@@ -1,0 +1,25 @@
+name: Probe Hugging Face repos
+on:
+  workflow_dispatch:
+    inputs:
+      repos:
+        description: "Space-separated HF repos"
+        required: true
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          for r in ${{ github.event.inputs.repos }}; do
+            echo "=== $r"
+            curl -s "https://huggingface.co/api/models/$r/tree/main?recursive=true" \
+              | python3 -c "import json,sys
+          try:
+            d=json.load(sys.stdin)
+          except Exception as e:
+            print('ERR',e); sys.exit()
+          if isinstance(d,dict): print('ERR',d); sys.exit()
+          for f in d:
+            if f.get('type')=='file' and f['path'].endswith(('.gguf','.safetensors')):
+              print(f\"{f.get('size',0)/1e9:7.2f} GB  {f['path']}\")"
+          done
