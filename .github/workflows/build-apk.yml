@@ -9,6 +9,12 @@ on:
       release_tag:
         description: "Release to publish the APKs as"
         default: "1.0.7-cluster-video"
+      build_number:
+        description: "Build number (raises the Android versionCode)"
+        default: ""
+      skip_patch:
+        description: "Skip patches whose name contains this text"
+        default: ""
       key_run_id:
         description: "Earlier build run whose signing key to reuse (if no KEYSTORE_BASE64 secret)"
         default: "49245088651"
@@ -38,8 +44,10 @@ jobs:
       - name: Apply patches
         working-directory: app
         run: |
+          SKIP="${{ github.event.inputs.skip_patch }}"
           for p in ../buildrepo/patches/*.patch; do
             [ -e "$p" ] || continue
+            if [ -n "$SKIP" ] && [[ "$(basename "$p")" == *"$SKIP"* ]]; then echo "Skipping $p"; continue; fi
             echo "Applying $p"
             git apply --whitespace=nowarn "$p"
           done
@@ -118,7 +126,9 @@ jobs:
 
       - name: Build release APKs
         working-directory: app
-        run: flutter build apk --release --split-per-abi
+        run: |
+          BN="${{ github.event.inputs.build_number }}"
+          flutter build apk --release --split-per-abi ${BN:+--build-number=$BN}
 
       - name: Upload APKs
         uses: actions/upload-artifact@v4
