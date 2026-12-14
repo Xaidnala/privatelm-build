@@ -13,13 +13,14 @@ jobs:
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
           gh release download "${{ github.event.inputs.tag }}" -R "$GITHUB_REPOSITORY" -p 'app-arm64-v8a-release.apk'
-          unzip -l app-arm64-v8a-release.apk | grep -E 'lib/arm64-v8a/' | awk '{printf "%8.1f MB  %s\n", $1/1e6, $4}'
-          echo "--- exported video functions"
-          unzip -o -q app-arm64-v8a-release.apk 'lib/arm64-v8a/libsd_video.so' -d x && nm -D --defined-only x/lib/arm64-v8a/libsd_video.so | grep -E ' sdv_|create_(animated_webp|webm)' || echo "libsd_video.so MISSING"
-          echo "--- output formats"
-          strings x/lib/arm64-v8a/libsd_video.so | grep -c 'WebM export failed' | sed 's/^/webm-marker: /'
-          strings x/lib/arm64-v8a/libsd_video.so | grep -c -E '^(ANMF|ANIM)$' | sed 's/^/webp-anim-marker: /'
-          strings x/lib/arm64-v8a/libsd_video.so | grep -c 'MJPG' | sed 's/^/avi-marker: /'
-          echo "--- signing certificate"
-          keytool -printcert -jarfile app-arm64-v8a-release.apk | grep -E 'SHA256:|Owner' | head -2
+          echo "--- apksigner"
+          $BT/apksigner verify --verbose --print-certs app-arm64-v8a-release.apk 2>&1 | grep -v -i warning | head -20 || true
+          echo "--- zipalign 16k"
+          $BT/zipalign -c -P 16 -v 4 app-arm64-v8a-release.apk 2>&1 | grep -E -i 'BAD|fail|succes|lib/arm64' | head -40 || true
+          echo "--- badging"
+          $BT/aapt2 dump badging app-arm64-v8a-release.apk 2>&1 | grep -E "^package|sdkVersion|native-code|ERROR" | head
+          echo "--- elf alignment"
+          unzip -o -q app-arm64-v8a-release.apk 'lib/arm64-v8a/*' -d x
+          for f in x/lib/arm64-v8a/*.so; do a=$(readelf -lW "$f" | awk '/LOAD/{print $NF; exit}'); echo "$a $(basename $f)"; done
