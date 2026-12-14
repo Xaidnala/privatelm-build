@@ -24,3 +24,9 @@ jobs:
           echo "--- elf alignment"
           unzip -o -q app-arm64-v8a-release.apk 'lib/arm64-v8a/*' -d x
           for f in x/lib/arm64-v8a/*.so; do a=$(readelf -lW "$f" | awk '/LOAD/{print $NF; exit}'); echo "$a $(basename $f)"; done
+          echo "--- elf details"
+          for f in libsd_video.so libsd_jni.so libggml-base.so; do echo "== $f"; readelf -hdW x/lib/arm64-v8a/$f | grep -E 'NEEDED|TEXTREL|FLAGS|Machine|Class|SONAME' ; done
+          echo "--- manifest"
+          $BT/aapt2 dump xmltree app-arm64-v8a-release.apk --file AndroidManifest.xml | grep -i -E 'extractNativeLibs|uses-native-library|largeHeap|pageSize' | head
+          echo "--- zip check"
+          python3 -c "import zipfile,collections;z=zipfile.ZipFile('app-arm64-v8a-release.apk');n=[i.filename for i in z.infolist()];print('entries',len(n),'dupes',[k for k,v in collections.Counter(n).items() if v>1][:5]);print('bad',z.testzip())"
