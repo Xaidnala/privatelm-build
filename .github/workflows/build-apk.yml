@@ -8,7 +8,7 @@ on:
         default: "1.0.7-cluster"
       release_tag:
         description: "Release to publish the APKs as"
-        default: "1.0.7-cluster-models"
+        default: "1.0.7-cluster-video"
       key_run_id:
         description: "Earlier build run whose signing key to reuse (if no KEYSTORE_BASE64 secret)"
         default: "49245088651"
@@ -47,7 +47,8 @@ jobs:
       - name: Check new model download links
         run: |
           fail=0
-          for u in $(grep -h '^+' buildrepo/patches/*.patch | grep -o "https://huggingface.co/[^']*"); do
+          urls=$( (grep -h '^+' buildrepo/patches/*.patch | grep -o "https://huggingface.co/[^'$]*/resolve/[^']*"; cat buildrepo/patches/urls.txt 2>/dev/null) | sort -u)
+          for u in $urls; do
             code=$(curl -s -o /dev/null -L -I -w '%{http_code}' "$u")
             size=$(curl -s -L -I "$u" | grep -i '^x-linked-size\|^content-length' | tail -1 | tr -d '\r' | awk '{printf "%.2f GB", $2/1e9}')
             echo "$code $size $u"
@@ -111,6 +112,10 @@ jobs:
         working-directory: app
         run: flutter pub get
 
+      - name: Check Dart code (fails fast before the long native build)
+        working-directory: app
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings lib
+
       - name: Build release APKs
         working-directory: app
         run: flutter build apk --release --split-per-abi
@@ -131,7 +136,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ github.event.inputs.release_tag || '1.0.7-cluster-models' }}"
+          TAG="${{ github.event.inputs.release_tag || '1.0.7-cluster-video' }}"
           gh release delete "$TAG" -R "$GITHUB_REPOSITORY" -y --cleanup-tag 2>/dev/null || true
           gh release create "$TAG" app/build/app/outputs/flutter-apk/*.apk \
             -R "$GITHUB_REPOSITORY" --title "PrivateLM $TAG" \

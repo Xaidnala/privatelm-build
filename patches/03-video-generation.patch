@@ -1,0 +1,1099 @@
+diff --git a/lib/ffi/sd_video_bindings.dart b/lib/ffi/sd_video_bindings.dart
+new file mode 100644
+index 0000000..d6b0392
+--- /dev/null
++++ b/lib/ffi/sd_video_bindings.dart
+@@ -0,0 +1,187 @@
++// FFI bindings for libsd_video.so (Wan video generation).
++// Native source: local_plugins/sd_flutter_android/android/src/main/cpp/sd_video.cpp
++
++import 'dart:ffi';
++import 'dart:io';
++import 'dart:isolate';
++
++import 'package:ffi/ffi.dart';
++
++typedef _InitNative = Pointer<Void> Function(
++    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Int32);
++typedef _Init = Pointer<Void> Function(
++    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, int);
++
++typedef _FreeNative = Void Function(Pointer<Void>);
++typedef _Free = void Function(Pointer<Void>);
++
++typedef _GenerateNative = Int32 Function(
++  Pointer<Void> ctx,
++  Pointer<Utf8> prompt,
++  Pointer<Utf8> negative,
++  Pointer<Utf8> initImage,
++  Int32 width,
++  Int32 height,
++  Int32 frames,
++  Int32 steps,
++  Float cfg,
++  Float flowShift,
++  Int64 seed,
++  Int32 fps,
++  Pointer<Utf8> outWebp,
++  Pointer<Utf8> outWebm,
++);
++typedef _Generate = int Function(
++  Pointer<Void> ctx,
++  Pointer<Utf8> prompt,
++  Pointer<Utf8> negative,
++  Pointer<Utf8> initImage,
++  int width,
++  int height,
++  int frames,
++  int steps,
++  double cfg,
++  double flowShift,
++  int seed,
++  int fps,
++  Pointer<Utf8> outWebp,
++  Pointer<Utf8> outWebm,
++);
++
++typedef _IntNative = Int32 Function();
++typedef _Int = int Function();
++typedef _StrNative = Pointer<Utf8> Function();
++typedef _Str = Pointer<Utf8> Function();
++
++class SdVideoLib {
++  SdVideoLib._(DynamicLibrary lib)
++      : _init = lib.lookupFunction<_InitNative, _Init>('sdv_init'),
++        _free = lib.lookupFunction<_FreeNative, _Free>('sdv_free'),
++        _generate =
++            lib.lookupFunction<_GenerateNative, _Generate>('sdv_generate'),
++        progressStep =
++            lib.lookupFunction<_IntNative, _Int>('sdv_progress_step'),
++        progressSteps =
++            lib.lookupFunction<_IntNative, _Int>('sdv_progress_steps'),
++        phase = lib.lookupFunction<_IntNative, _Int>('sdv_phase'),
++        _lastError = lib.lookupFunction<_StrNative, _Str>('sdv_last_error');
++
++  static SdVideoLib? _instance;
++
++  /// Opens libsd_video.so. Throws if the library is missing.
++  static SdVideoLib open() {
++    if (_instance != null) return _instance!;
++    if (!Platform.isAndroid) {
++      throw UnsupportedError('Video generation is only available on Android');
++    }
++    _instance = SdVideoLib._(DynamicLibrary.open('libsd_video.so'));
++    return _instance!;
++  }
++
++  final _Init _init;
++  final _Free _free;
++  final _Generate _generate;
++  final _Int progressStep;
++  final _Int progressSteps;
++
++  /// 0 idle, 1 loading, 2 sampling, 3 saving, 4 done, -1 error.
++  final _Int phase;
++  final _Str _lastError;
++
++  String lastError() => _lastError().toDartString();
++}
++
++/// Everything one generation needs. Plain data so it can cross isolates.
++class VideoJob {
++  final String diffusionPath;
++  final String vaePath;
++  final String t5Path;
++  final String prompt;
++  final String negativePrompt;
++  final String? initImagePath;
++  final int width;
++  final int height;
++  final int frames;
++  final int steps;
++  final double cfg;
++  final double flowShift;
++  final int seed;
++  final int fps;
++  final String outWebp;
++  final String outWebm;
++
++  const VideoJob({
++    required this.diffusionPath,
++    required this.vaePath,
++    required this.t5Path,
++    required this.prompt,
++    this.negativePrompt = '',
++    this.initImagePath,
++    required this.width,
++    required this.height,
++    required this.frames,
++    required this.steps,
++    required this.cfg,
++    required this.flowShift,
++    required this.seed,
++    required this.fps,
++    required this.outWebp,
++    required this.outWebm,
++  });
++}
++
++class VideoResult {
++  final int frames;
++  final String? error;
++  const VideoResult(this.frames, this.error);
++  bool get ok => error == null && frames > 0;
++}
++
++/// Loads the model, generates the clip and frees the model, all on a
++/// background isolate so the UI stays responsive. Progress can be read
++/// meanwhile from the main isolate with [SdVideoLib.progressStep].
++Future<VideoResult> runVideoJob(VideoJob job) {
++  return Isolate.run(() {
++    final lib = SdVideoLib.open();
++    final toFree = <Pointer<Utf8>>[];
++    Pointer<Utf8> s(String v) {
++      final p = v.toNativeUtf8();
++      toFree.add(p);
++      return p;
++    }
++
++    try {
++      final ctx = lib._init(
++          s(job.diffusionPath), s(job.vaePath), s(job.t5Path), 0);
++      if (ctx == nullptr) {
++        return VideoResult(0, lib.lastError());
++      }
++      try {
++        final n = lib._generate(
++          ctx,
++          s(job.prompt),
++          s(job.negativePrompt),
++          s(job.initImagePath ?? ''),
++          job.width,
++          job.height,
++          job.frames,
++          job.steps,
++          job.cfg,
++          job.flowShift,
++          job.seed,
++          job.fps,
++          s(job.outWebp),
++          s(job.outWebm),
++        );
++        if (n <= 0) return VideoResult(0, lib.lastError());
++        return VideoResult(n, null);
++      } finally {
++        lib._free(ctx);
++      }
++    } finally {
++      for (final p in toFree) {
++        malloc.free(p);
++      }
++    }
++  });
++}
+diff --git a/lib/views/settings_view.dart b/lib/views/settings_view.dart
+index 6d1d09f..587b3c5 100644
+--- a/lib/views/settings_view.dart
++++ b/lib/views/settings_view.dart
+@@ -13,6 +13,7 @@ import '../services/device_info_native.dart' as platform_info;
+ import '../ffi/sd_ffi_bindings.dart';
+ import '../services/cluster_service.dart';
+ import 'cluster_view.dart';
++import 'video_view.dart';
+ import 'log_view.dart';
+ import '../core/haptics.dart';
+ 
+@@ -126,6 +127,12 @@ class SettingsView extends GetView<SettingsController> {
+                   chevron: true,
+                   onTap: () => Get.to(() => const ClusterView()),
+                 ),
++              AppRow(
++                icon: Icons.movie_creation_outlined,
++                title: 'Video generation',
++                chevron: true,
++                onTap: () => Get.to(() => const VideoView()),
++              ),
+             ]),
+             const SectionHeader('About'),
+             AppGroup(dividerIndent: 60, children: [
+diff --git a/lib/views/video_view.dart b/lib/views/video_view.dart
+new file mode 100644
+index 0000000..6268b0f
+--- /dev/null
++++ b/lib/views/video_view.dart
+@@ -0,0 +1,614 @@
++// Video generation screen (Wan2.1 / Wan2.2 through stable-diffusion.cpp).
++//
++// Self-contained: its own model list, downloads and generation, so it does
++// not touch the chat or image-generation flows.
++
++import 'dart:async';
++import 'dart:io';
++import 'dart:math';
++
++import 'package:dio/dio.dart';
++import 'package:flutter/material.dart';
++import 'package:gal/gal.dart';
++import 'package:image_picker/image_picker.dart';
++import 'package:path_provider/path_provider.dart';
++import 'package:share_plus/share_plus.dart';
++
++import '../ffi/sd_video_bindings.dart';
++
++class VideoFile {
++  final String filename;
++  final String url;
++  final double gb;
++  const VideoFile(this.filename, this.url, this.gb);
++}
++
++class VideoModel {
++  final String id;
++  final String name;
++  final String description;
++  final VideoFile diffusion;
++  final VideoFile vae;
++  final VideoFile textEncoder;
++  final bool supportsStartImage;
++  final int sizeMultiple; // width/height must be a multiple of this
++  const VideoModel({
++    required this.id,
++    required this.name,
++    required this.description,
++    required this.diffusion,
++    required this.vae,
++    required this.textEncoder,
++    required this.supportsStartImage,
++    required this.sizeMultiple,
++  });
++
++  List<VideoFile> get files => [diffusion, vae, textEncoder];
++  double get totalGb => files.fold(0.0, (a, f) => a + f.gb);
++}
++
++const _hf = 'https://huggingface.co/';
++
++const _umt5 = VideoFile(
++  'umt5-xxl-encoder-Q3_K_M.gguf',
++  '${_hf}city96/umt5-xxl-encoder-gguf/resolve/main/umt5-xxl-encoder-Q3_K_M.gguf',
++  3.06,
++);
++const _wan21Vae = VideoFile(
++  'wan_2.1_vae.safetensors',
++  '${_hf}Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/vae/wan_2.1_vae.safetensors',
++  0.25,
++);
++const _wan22Vae = VideoFile(
++  'Wan2.2_VAE.safetensors',
++  '${_hf}QuantStack/Wan2.2-TI2V-5B-GGUF/resolve/main/VAE/Wan2.2_VAE.safetensors',
++  1.41,
++);
++
++const videoModels = <VideoModel>[
++  VideoModel(
++    id: 'wan21-t2v-1.3b-q4',
++    name: 'Wan2.1 T2V 1.3B (Q4_K_M)',
++    description: 'Fastest. Text to video. Needs ~6 GB free RAM.',
++    diffusion: VideoFile('Wan2.1-T2V-1.3B-Q4_K_M.gguf',
++        '${_hf}samuelchristlie/Wan2.1-T2V-1.3B-GGUF/resolve/main/Wan2.1-T2V-1.3B-Q4_K_M.gguf', 0.98),
++    vae: _wan21Vae,
++    textEncoder: _umt5,
++    supportsStartImage: false,
++    sizeMultiple: 16,
++  ),
++  VideoModel(
++    id: 'wan21-t2v-1.3b-q8',
++    name: 'Wan2.1 T2V 1.3B (Q8_0)',
++    description: 'Better quality than Q4, a little slower. Text to video.',
++    diffusion: VideoFile('Wan2.1-T2V-1.3B-Q8_0.gguf',
++        '${_hf}samuelchristlie/Wan2.1-T2V-1.3B-GGUF/resolve/main/Wan2.1-T2V-1.3B-Q8_0.gguf', 1.54),
++    vae: _wan21Vae,
++    textEncoder: _umt5,
++    supportsStartImage: false,
++    sizeMultiple: 16,
++  ),
++  VideoModel(
++    id: 'wan21-vace-1.3b-q4',
++    name: 'Wan2.1 VACE 1.3B (Q4_K_M)',
++    description: 'Text to video, or animate a reference picture you pick.',
++    diffusion: VideoFile('wan2.1-vace-1.3b-q4_k_m.gguf',
++        '${_hf}calcuis/wan-1.3b-gguf/resolve/main/wan2.1-vace-1.3b-q4_k_m.gguf', 1.52),
++    vae: _wan21Vae,
++    textEncoder: _umt5,
++    supportsStartImage: true,
++    sizeMultiple: 16,
++  ),
++  VideoModel(
++    id: 'wan22-ti2v-5b-q3',
++    name: 'Wan2.2 TI2V 5B (Q3_K_M)',
++    description: 'Newer and sharper. Text or image to video. Needs 10 GB+ RAM, slow.',
++    diffusion: VideoFile('Wan2.2-TI2V-5B-Q3_K_M.gguf',
++        '${_hf}QuantStack/Wan2.2-TI2V-5B-GGUF/resolve/main/Wan2.2-TI2V-5B-Q3_K_M.gguf', 2.55),
++    vae: _wan22Vae,
++    textEncoder: _umt5,
++    supportsStartImage: true,
++    sizeMultiple: 32,
++  ),
++  VideoModel(
++    id: 'wan22-ti2v-5b-q4',
++    name: 'Wan2.2 TI2V 5B (Q4_K_M)',
++    description: 'Best quality here. Text or image to video. Needs 12 GB+ RAM, very slow.',
++    diffusion: VideoFile('Wan2.2-TI2V-5B-Q4_K_M.gguf',
++        '${_hf}QuantStack/Wan2.2-TI2V-5B-GGUF/resolve/main/Wan2.2-TI2V-5B-Q4_K_M.gguf', 3.43),
++    vae: _wan22Vae,
++    textEncoder: _umt5,
++    supportsStartImage: true,
++    sizeMultiple: 32,
++  ),
++];
++
++class _Preset {
++  final String label;
++  final int width;
++  final int height;
++  final int frames;
++  final int steps;
++  const _Preset(this.label, this.width, this.height, this.frames, this.steps);
++}
++
++// Wan needs frames = 4k + 1. Sizes are multiples of 32 so they suit every model.
++const _presets = <_Preset>[
++  _Preset('Quick test (256×160, 9 frames)', 256, 160, 9, 12),
++  _Preset('Normal (320×192, 17 frames)', 320, 192, 17, 20),
++  _Preset('Better (480×288, 33 frames)', 480, 288, 33, 25),
++];
++
++class VideoView extends StatefulWidget {
++  const VideoView({super.key});
++
++  @override
++  State<VideoView> createState() => _VideoViewState();
++}
++
++class _VideoViewState extends State<VideoView> {
++  final _prompt = TextEditingController();
++  final _dio = Dio();
++
++  Directory? _dir;
++  VideoModel _model = videoModels.first;
++  _Preset _preset = _presets[1];
++  bool _portrait = false;
++  String? _startImage;
++
++  final Map<String, double> _downloadProgress = {}; // filename -> 0..1
++  final Map<String, CancelToken> _cancelTokens = {};
++  final Set<String> _onDisk = {};
++
++  bool _generating = false;
++  String _status = '';
++  double _progress = 0;
++  Timer? _poll;
++  DateTime? _startedAt;
++  String? _resultWebp;
++  String? _resultWebm;
++  String? _error;
++
++  @override
++  void initState() {
++    super.initState();
++    _init();
++  }
++
++  @override
++  void dispose() {
++    _poll?.cancel();
++    _prompt.dispose();
++    for (final t in _cancelTokens.values) {
++      t.cancel();
++    }
++    super.dispose();
++  }
++
++  Future<void> _init() async {
++    final docs = await getApplicationDocumentsDirectory();
++    final dir = Directory('${docs.path}/video_models');
++    if (!dir.existsSync()) dir.createSync(recursive: true);
++    _dir = dir;
++    _refreshOnDisk();
++  }
++
++  void _refreshOnDisk() {
++    final dir = _dir;
++    if (dir == null) return;
++    final names = <String>{};
++    for (final m in videoModels) {
++      for (final f in m.files) {
++        if (File('${dir.path}/${f.filename}').existsSync()) names.add(f.filename);
++      }
++    }
++    if (mounted) {
++      setState(() {
++        _onDisk
++          ..clear()
++          ..addAll(names);
++      });
++    }
++  }
++
++  String _path(VideoFile f) => '${_dir!.path}/${f.filename}';
++  bool _ready(VideoModel m) => m.files.every((f) => _onDisk.contains(f.filename));
++  bool _downloading(VideoModel m) =>
++      m.files.any((f) => _downloadProgress.containsKey(f.filename));
++
++  Future<void> _download(VideoModel m) async {
++    if (_dir == null) return;
++    for (final f in m.files) {
++      if (_onDisk.contains(f.filename) || _downloadProgress.containsKey(f.filename)) {
++        continue;
++      }
++      final token = CancelToken();
++      _cancelTokens[f.filename] = token;
++      setState(() => _downloadProgress[f.filename] = 0);
++      final part = '${_path(f)}.part';
++      try {
++        await _dio.download(
++          f.url,
++          part,
++          cancelToken: token,
++          onReceiveProgress: (got, total) {
++            if (!mounted) return;
++            final t = total > 0 ? total : (f.gb * 1e9);
++            setState(() => _downloadProgress[f.filename] = (got / t).clamp(0, 1).toDouble());
++          },
++        );
++        File(part).renameSync(_path(f));
++      } catch (e) {
++        try {
++          File(part).deleteSync();
++        } catch (_) {}
++        if (mounted && !(e is DioException && CancelToken.isCancel(e))) {
++          ScaffoldMessenger.of(context).showSnackBar(
++              SnackBar(content: Text('Download failed: ${f.filename}')));
++        }
++        _downloadProgress.remove(f.filename);
++        _cancelTokens.remove(f.filename);
++        _refreshOnDisk();
++        return;
++      }
++      _downloadProgress.remove(f.filename);
++      _cancelTokens.remove(f.filename);
++      _refreshOnDisk();
++    }
++  }
++
++  void _cancelDownload(VideoModel m) {
++    for (final f in m.files) {
++      _cancelTokens[f.filename]?.cancel();
++    }
++  }
++
++  Future<void> _delete(VideoModel m) async {
++    // Shared files (text encoder, VAE) are kept if another downloaded model uses them.
++    final keep = <String>{};
++    for (final other in videoModels) {
++      if (other.id == m.id) continue;
++      if (_onDisk.contains(other.diffusion.filename)) {
++        keep.addAll(other.files.map((f) => f.filename));
++      }
++    }
++    for (final f in m.files) {
++      if (keep.contains(f.filename)) continue;
++      try {
++        File(_path(f)).deleteSync();
++      } catch (_) {}
++    }
++    _refreshOnDisk();
++  }
++
++  Future<void> _pickStartImage() async {
++    final x = await ImagePicker().pickImage(source: ImageSource.gallery);
++    if (x != null) setState(() => _startImage = x.path);
++  }
++
++  Future<void> _generate() async {
++    final prompt = _prompt.text.trim();
++    if (prompt.isEmpty || !_ready(_model) || _generating) return;
++    FocusScope.of(context).unfocus();
++
++    final outDir = Directory('${_dir!.path}/../generated_videos');
++    if (!outDir.existsSync()) outDir.createSync(recursive: true);
++    final stamp = DateTime.now().millisecondsSinceEpoch;
++    final webp = '${outDir.path}/video_$stamp.webp';
++    final webm = '${outDir.path}/video_$stamp.webm';
++
++    var w = _preset.width, h = _preset.height;
++    if (_portrait) {
++      final t = w;
++      w = h;
++      h = t;
++    }
++    final mult = _model.sizeMultiple;
++    w = (w ~/ mult) * mult;
++    h = (h ~/ mult) * mult;
++
++    setState(() {
++      _generating = true;
++      _error = null;
++      _resultWebp = null;
++      _resultWebm = null;
++      _progress = 0;
++      _status = 'Loading model…';
++      _startedAt = DateTime.now();
++    });
++
++    final SdVideoLib lib;
++    try {
++      lib = SdVideoLib.open();
++    } catch (e) {
++      setState(() {
++        _generating = false;
++        _error = 'Video engine not found in this build: $e';
++      });
++      return;
++    }
++
++    _poll = Timer.periodic(const Duration(milliseconds: 700), (_) {
++      if (!mounted) return;
++      final phase = lib.phase();
++      final step = lib.progressStep();
++      final steps = lib.progressSteps();
++      final elapsed = DateTime.now().difference(_startedAt!);
++      final mins = elapsed.inMinutes, secs = elapsed.inSeconds % 60;
++      final time = '${mins}m ${secs.toString().padLeft(2, '0')}s';
++      setState(() {
++        if (phase == 1) {
++          _status = 'Loading model… $time';
++        } else if (phase == 2) {
++          _progress = steps > 0 ? step / steps : 0;
++          _status = step == 0
++              ? 'Reading prompt… $time'
++              : 'Step $step of $steps · $time';
++        } else if (phase == 3) {
++          _progress = 1;
++          _status = 'Decoding frames and saving… $time';
++        }
++      });
++    });
++
++    final job = VideoJob(
++      diffusionPath: _path(_model.diffusion),
++      vaePath: _path(_model.vae),
++      t5Path: _path(_model.textEncoder),
++      prompt: prompt,
++      initImagePath: _model.supportsStartImage ? _startImage : null,
++      width: w,
++      height: h,
++      frames: _preset.frames,
++      steps: _preset.steps,
++      cfg: 6.0,
++      flowShift: 3.0,
++      seed: Random().nextInt(1 << 31),
++      fps: 16,
++      outWebp: webp,
++      outWebm: webm,
++    );
++
++    VideoResult result;
++    try {
++      result = await runVideoJob(job);
++    } catch (e) {
++      result = VideoResult(0, e.toString());
++    }
++    _poll?.cancel();
++    if (!mounted) return;
++    setState(() {
++      _generating = false;
++      if (result.ok && File(webp).existsSync()) {
++        _resultWebp = webp;
++        _resultWebm = File(webm).existsSync() ? webm : null;
++        final took = DateTime.now().difference(_startedAt!);
++        _status = '${result.frames} frames in ${took.inMinutes}m ${took.inSeconds % 60}s';
++      } else {
++        _error = result.error?.isNotEmpty == true
++            ? result.error
++            : 'Generation failed. The phone may have run out of memory.';
++        _status = '';
++      }
++    });
++  }
++
++  Future<void> _save() async {
++    final path = _resultWebm ?? _resultWebp;
++    if (path == null) return;
++    try {
++      if (path.endsWith('.webm')) {
++        await Gal.putVideo(path);
++      } else {
++        await Gal.putImage(path);
++      }
++      if (mounted) {
++        ScaffoldMessenger.of(context)
++            .showSnackBar(const SnackBar(content: Text('Saved to gallery')));
++      }
++    } catch (e) {
++      if (mounted) {
++        ScaffoldMessenger.of(context)
++            .showSnackBar(SnackBar(content: Text('Could not save: $e')));
++      }
++    }
++  }
++
++  Future<void> _share() async {
++    final path = _resultWebm ?? _resultWebp;
++    if (path == null) return;
++    await Share.shareXFiles([XFile(path)]);
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = Theme.of(context);
++    return Scaffold(
++      appBar: AppBar(title: const Text('Video generation')),
++      body: _dir == null
++          ? const Center(child: CircularProgressIndicator())
++          : ListView(
++              padding: const EdgeInsets.all(16),
++              children: [
++                Text(
++                  'Runs fully on this phone. Expect 15–60 minutes for a short clip, '
++                  'longer on the 5B models. Keep the app open and the phone charging. '
++                  'All models share one 3 GB text encoder.',
++                  style: theme.textTheme.bodySmall,
++                ),
++                const SizedBox(height: 16),
++                Text('Models', style: theme.textTheme.titleMedium),
++                const SizedBox(height: 8),
++                for (final m in videoModels) _modelTile(m, theme),
++                const SizedBox(height: 20),
++                Text('Create', style: theme.textTheme.titleMedium),
++                const SizedBox(height: 8),
++                TextField(
++                  controller: _prompt,
++                  minLines: 2,
++                  maxLines: 5,
++                  enabled: !_generating,
++                  decoration: const InputDecoration(
++                    border: OutlineInputBorder(),
++                    hintText: 'Describe the clip, e.g. "a cat walking on a beach at sunset"',
++                  ),
++                ),
++                const SizedBox(height: 12),
++                DropdownButtonFormField<_Preset>(
++                  value: _preset,
++                  decoration: const InputDecoration(
++                      border: OutlineInputBorder(), labelText: 'Size and length'),
++                  items: [
++                    for (final p in _presets)
++                      DropdownMenuItem(value: p, child: Text(p.label)),
++                  ],
++                  onChanged: _generating ? null : (p) => setState(() => _preset = p!),
++                ),
++                SwitchListTile(
++                  contentPadding: EdgeInsets.zero,
++                  title: const Text('Portrait (vertical)'),
++                  value: _portrait,
++                  onChanged: _generating ? null : (v) => setState(() => _portrait = v),
++                ),
++                if (_model.supportsStartImage)
++                  Row(children: [
++                    Expanded(
++                      child: Text(
++                        _startImage == null
++                            ? 'Start image: none (text to video)'
++                            : 'Start image: ${_startImage!.split('/').last}',
++                        style: theme.textTheme.bodySmall,
++                        overflow: TextOverflow.ellipsis,
++                      ),
++                    ),
++                    TextButton(
++                      onPressed: _generating ? null : _pickStartImage,
++                      child: const Text('Pick'),
++                    ),
++                    if (_startImage != null)
++                      TextButton(
++                        onPressed: _generating ? null : () => setState(() => _startImage = null),
++                        child: const Text('Clear'),
++                      ),
++                  ]),
++                const SizedBox(height: 8),
++                FilledButton.icon(
++                  icon: const Icon(Icons.movie_creation_outlined),
++                  label: Text(_ready(_model)
++                      ? 'Generate with ${_model.name}'
++                      : 'Download ${_model.name} first'),
++                  onPressed: (_ready(_model) && !_generating) ? _generate : null,
++                ),
++                if (_generating || _status.isNotEmpty) ...[
++                  const SizedBox(height: 16),
++                  if (_generating)
++                    LinearProgressIndicator(value: _progress > 0 ? _progress : null),
++                  const SizedBox(height: 6),
++                  Text(_status, style: theme.textTheme.bodySmall),
++                ],
++                if (_error != null) ...[
++                  const SizedBox(height: 12),
++                  Text(_error!, style: TextStyle(color: theme.colorScheme.error)),
++                ],
++                if (_resultWebp != null) ...[
++                  const SizedBox(height: 16),
++                  ClipRRect(
++                    borderRadius: BorderRadius.circular(12),
++                    child: Image.file(File(_resultWebp!), fit: BoxFit.contain,
++                        gaplessPlayback: true),
++                  ),
++                  const SizedBox(height: 8),
++                  Row(children: [
++                    Expanded(
++                      child: OutlinedButton.icon(
++                        icon: const Icon(Icons.download_outlined),
++                        label: const Text('Save'),
++                        onPressed: _save,
++                      ),
++                    ),
++                    const SizedBox(width: 12),
++                    Expanded(
++                      child: OutlinedButton.icon(
++                        icon: const Icon(Icons.share_outlined),
++                        label: const Text('Share'),
++                        onPressed: _share,
++                      ),
++                    ),
++                  ]),
++                ],
++                const SizedBox(height: 32),
++              ],
++            ),
++    );
++  }
++
++  Widget _modelTile(VideoModel m, ThemeData theme) {
++    final ready = _ready(m);
++    final busy = _downloading(m);
++    final missingGb = m.files
++        .where((f) => !_onDisk.contains(f.filename))
++        .fold(0.0, (a, f) => a + f.gb);
++    double? progress;
++    if (busy) {
++      final active = m.files.where((f) => _downloadProgress.containsKey(f.filename));
++      if (active.isNotEmpty) progress = _downloadProgress[active.first.filename];
++    }
++    final selected = _model.id == m.id;
++
++    return Card(
++      margin: const EdgeInsets.only(bottom: 8),
++      shape: RoundedRectangleBorder(
++        borderRadius: BorderRadius.circular(12),
++        side: BorderSide(
++          color: selected ? theme.colorScheme.primary : theme.dividerColor,
++          width: selected ? 2 : 1,
++        ),
++      ),
++      child: InkWell(
++        borderRadius: BorderRadius.circular(12),
++        onTap: _generating ? null : () => setState(() => _model = m),
++        child: Padding(
++          padding: const EdgeInsets.all(12),
++          child: Column(
++            crossAxisAlignment: CrossAxisAlignment.start,
++            children: [
++              Row(children: [
++                Expanded(child: Text(m.name, style: theme.textTheme.titleSmall)),
++                if (ready)
++                  Icon(Icons.check_circle, color: theme.colorScheme.primary, size: 20),
++              ]),
++              const SizedBox(height: 4),
++              Text(m.description, style: theme.textTheme.bodySmall),
++              const SizedBox(height: 4),
++              Text(
++                ready
++                    ? 'Downloaded · ${m.totalGb.toStringAsFixed(1)} GB'
++                    : '${missingGb.toStringAsFixed(1)} GB to download',
++                style: theme.textTheme.bodySmall,
++              ),
++              if (busy) ...[
++                const SizedBox(height: 6),
++                LinearProgressIndicator(value: progress),
++              ],
++              Align(
++                alignment: Alignment.centerRight,
++                child: busy
++                    ? TextButton(onPressed: () => _cancelDownload(m), child: const Text('Cancel'))
++                    : ready
++                        ? TextButton(
++                            onPressed: _generating ? null : () => _delete(m),
++                            child: const Text('Delete'))
++                        : TextButton(
++                            onPressed: () {
++                              setState(() => _model = m);
++                              _download(m);
++                            },
++                            child: const Text('Download')),
++              ),
++            ],
++          ),
++        ),
++      ),
++    );
++  }
++}
+diff --git a/local_plugins/sd_flutter_android/android/CMakeLists.txt b/local_plugins/sd_flutter_android/android/CMakeLists.txt
+index ee35de7..e82cb4c 100644
+--- a/local_plugins/sd_flutter_android/android/CMakeLists.txt
++++ b/local_plugins/sd_flutter_android/android/CMakeLists.txt
+@@ -82,3 +82,32 @@ target_include_directories(sd_jni PRIVATE
+ if(SD_VULKAN)
+     target_include_directories(sd_jni PRIVATE ${Vulkan_INCLUDE_DIRS})
+ endif()
++
++# ---------------------------------------------------------------------------
++# Video generation library (Wan2.1 / Wan2.2), used from Dart via FFI.
++# Built from the same stable-diffusion.cpp source so its structs always match.
++# Writes animated WebP (+ WebM when libwebm is available).
++# ---------------------------------------------------------------------------
++set(SD_CPP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/stable-diffusion.cpp)
++add_library(sd_video SHARED
++    src/main/cpp/sd_video.cpp
++    ${SD_CPP_DIR}/examples/common/media_io.cpp
++    ${SD_CPP_DIR}/examples/common/log.cpp
++)
++target_include_directories(sd_video PRIVATE
++    ${SD_CPP_DIR}/include
++    ${SD_CPP_DIR}/src
++    ${SD_CPP_DIR}/examples/common
++    ${SD_CPP_DIR}/thirdparty
++)
++target_link_libraries(sd_video PRIVATE stable-diffusion c++_shared android log)
++if(TARGET webp AND TARGET libwebpmux)
++    target_compile_definitions(sd_video PRIVATE SD_USE_WEBP)
++    target_link_libraries(sd_video PRIVATE webp libwebpmux)
++    message(STATUS "sd_video: animated WebP output enabled")
++endif()
++if(TARGET webm AND TARGET webp)
++    target_compile_definitions(sd_video PRIVATE SD_USE_WEBM)
++    target_link_libraries(sd_video PRIVATE webm)
++    message(STATUS "sd_video: WebM output enabled")
++endif()
+diff --git a/local_plugins/sd_flutter_android/android/src/main/cpp/sd_video.cpp b/local_plugins/sd_flutter_android/android/src/main/cpp/sd_video.cpp
+new file mode 100644
+index 0000000..42e7308
+--- /dev/null
++++ b/local_plugins/sd_flutter_android/android/src/main/cpp/sd_video.cpp
+@@ -0,0 +1,218 @@
++// Video generation (Wan2.1 / Wan2.2) for PrivateLM.
++//
++// A separate shared library built from the bundled stable-diffusion.cpp
++// source, so the structs used here always match the engine they are passed
++// to. Called from Dart through FFI (lib/ffi/sd_video_bindings.dart).
++//
++// Output: an animated WebP (shown in the app) and, when libwebm is built,
++// a WebM video next to it.
++
++#include <android/log.h>
++#include <atomic>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++
++#include "stable-diffusion.h"
++#include "media_io.h"
++
++#define TAG "SD_VIDEO"
++#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
++#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
++
++#if defined(__GNUC__) || defined(__clang__)
++#define SDV_API __attribute__((visibility("default")))
++#else
++#define SDV_API
++#endif
++
++static std::atomic<int> g_step{0};
++static std::atomic<int> g_steps{0};
++static std::atomic<int> g_phase{0};  // 0 idle, 1 loading, 2 sampling, 3 decoding/saving, 4 done, -1 error
++static std::string g_last_error;
++
++// Wan's recommended negative prompt (from stable-diffusion.cpp docs).
++static const char* kDefaultNegative =
++    "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，"
++    "JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，"
++    "手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走";
++
++static void sdv_log_cb(enum sd_log_level_t level, const char* text, void*) {
++    if (level >= SD_LOG_ERROR) {
++        LOGE("%s", text);
++        g_last_error = text ? text : "";
++    } else {
++        LOGI("%s", text);
++    }
++}
++
++static void sdv_progress_cb(int step, int steps, float, void*) {
++    g_step.store(step);
++    g_steps.store(steps);
++}
++
++static void free_frames(sd_image_t* frames, int n) {
++    if (!frames) return;
++    for (int i = 0; i < n; i++) {
++        free(frames[i].data);
++    }
++    free(frames);
++}
++
++extern "C" {
++
++// Load a Wan video model. Returns a context pointer, or NULL on failure.
++// t5_path: umt5-xxl text encoder. vae_path: Wan2.1 or Wan2.2 VAE.
++SDV_API void* sdv_init(const char* diffusion_path,
++                       const char* vae_path,
++                       const char* t5_path,
++                       int n_threads) {
++    g_phase.store(1);
++    g_step.store(0);
++    g_steps.store(0);
++    g_last_error.clear();
++    sd_set_log_callback(sdv_log_cb, nullptr);
++    sd_set_progress_callback(sdv_progress_cb, nullptr);
++
++    sd_ctx_params_t p;
++    sd_ctx_params_init(&p);
++    p.diffusion_model_path = diffusion_path;
++    p.vae_path = vae_path;
++    p.t5xxl_path = t5_path;
++    int cores = sd_get_num_physical_cores();
++    p.n_threads = n_threads > 0 ? n_threads : (cores > 4 ? 4 : cores);
++    p.free_params_immediately = false;
++    p.diffusion_flash_attn = true;
++    p.enable_mmap = true;
++
++    LOGI("Loading video model: %s (vae=%s, t5=%s, threads=%d)",
++         diffusion_path, vae_path, t5_path, p.n_threads);
++    sd_ctx_t* ctx = new_sd_ctx(&p);
++    if (!ctx) {
++        g_phase.store(-1);
++        if (g_last_error.empty()) g_last_error = "Could not load the video model";
++        return nullptr;
++    }
++    if (!sd_ctx_supports_video_generation(ctx)) {
++        free_sd_ctx(ctx);
++        g_phase.store(-1);
++        g_last_error = "This model does not support video generation";
++        return nullptr;
++    }
++    g_phase.store(0);
++    return ctx;
++}
++
++SDV_API void sdv_free(void* ctx) {
++    if (ctx) free_sd_ctx((sd_ctx_t*)ctx);
++}
++
++// Generate a clip. Writes out_webp (animated WebP) and, if non-empty and
++// supported, out_webm. init_image may be NULL/empty for text-to-video.
++// Returns the number of frames written, or -1 on failure.
++SDV_API int sdv_generate(void* ctx,
++                         const char* prompt,
++                         const char* negative_prompt,
++                         const char* init_image_path,
++                         int width,
++                         int height,
++                         int frames,
++                         int steps,
++                         float cfg_scale,
++                         float flow_shift,
++                         int64_t seed,
++                         int fps,
++                         const char* out_webp,
++                         const char* out_webm) {
++    if (!ctx) {
++        g_last_error = "No model loaded";
++        g_phase.store(-1);
++        return -1;
++    }
++    g_last_error.clear();
++    g_step.store(0);
++    g_steps.store(steps);
++    g_phase.store(2);
++
++    sd_vid_gen_params_t vp;
++    sd_vid_gen_params_init(&vp);
++    vp.prompt = prompt ? prompt : "";
++    vp.negative_prompt = (negative_prompt && negative_prompt[0]) ? negative_prompt : kDefaultNegative;
++    vp.width = width;
++    vp.height = height;
++    vp.video_frames = frames;
++    vp.seed = seed;
++    vp.sample_params.sample_method = EULER_SAMPLE_METHOD;
++    vp.sample_params.sample_steps = steps;
++    vp.sample_params.guidance.txt_cfg = cfg_scale;
++    vp.sample_params.flow_shift = flow_shift;
++
++    sd_image_t init = {0, 0, 0, nullptr};
++    if (init_image_path && init_image_path[0]) {
++        if (load_sd_image_from_file(&init, init_image_path, width, height, 3)) {
++            vp.init_image = init;
++            LOGI("Using start image %s", init_image_path);
++        } else {
++            LOGE("Could not read start image %s, continuing without it", init_image_path);
++        }
++    }
++
++    LOGI("Generating video %dx%d frames=%d steps=%d cfg=%.1f shift=%.1f",
++         width, height, frames, steps, cfg_scale, flow_shift);
++    int n = 0;
++    sd_image_t* out = generate_video((sd_ctx_t*)ctx, &vp, &n);
++    free(init.data);
++
++    if (!out || n <= 0) {
++        if (g_last_error.empty()) g_last_error = "Video generation failed (out of memory?)";
++        g_phase.store(-1);
++        free_frames(out, n);
++        return -1;
++    }
++
++    g_phase.store(3);
++    int rc = -1;
++#ifdef SD_USE_WEBP
++    rc = create_animated_webp_from_sd_images(out_webp, out, n, fps, 90);
++#else
++    // Fallback: MJPEG AVI (the app expects a file at out_webp either way).
++    rc = create_mjpg_avi_from_sd_images(out_webp, out, n, fps, 90);
++#endif
++#ifdef SD_USE_WEBM
++    if (out_webm && out_webm[0]) {
++        if (create_webm_from_sd_images(out_webm, out, n, fps, 90) != 0) {
++            LOGE("WebM export failed");
++        }
++    }
++#else
++    (void)out_webm;
++#endif
++    free_frames(out, n);
++
++    if (rc != 0) {
++        g_last_error = "Could not save the video file";
++        g_phase.store(-1);
++        return -1;
++    }
++    g_phase.store(4);
++    return n;
++}
++
++// Progress, safe to call from any thread while sdv_generate runs.
++SDV_API int sdv_progress_step(void) { return g_step.load(); }
++SDV_API int sdv_progress_steps(void) { return g_steps.load(); }
++SDV_API int sdv_phase(void) { return g_phase.load(); }
++
++// Last error message (valid until the next call into this library).
++SDV_API const char* sdv_last_error(void) { return g_last_error.c_str(); }
++
++SDV_API int sdv_has_webm(void) {
++#ifdef SD_USE_WEBM
++    return 1;
++#else
++    return 0;
++#endif
++}
++
++}  // extern "C"
