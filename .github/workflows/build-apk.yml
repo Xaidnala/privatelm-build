@@ -48,6 +48,13 @@ jobs:
           printf 'storeFile=%s\nstorePassword=privatelm123\nkeyAlias=privatelm\nkeyPassword=privatelm123\n' "$KS" > android/key.properties
           base64 -w0 "$KS" > keystore-base64.txt
 
+      - name: Install modern glslc (Vulkan shaders need cooperative matrix)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q glslc
+          sudo ln -sf "$(command -v glslc)" /usr/local/bin/glslc
+          glslc --version
+
       - name: Get packages
         run: flutter pub get
 
