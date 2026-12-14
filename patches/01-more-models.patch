@@ -1,0 +1,111 @@
+diff --git a/lib/core/constants.dart b/lib/core/constants.dart
+index 4cb8e2a..dedef2e 100644
+--- a/lib/core/constants.dart
++++ b/lib/core/constants.dart
+@@ -321,6 +321,106 @@ class AppConstants {
+       'description': 'Ultra-lightweight text model',
+       'template': 'llama3',
+     },
++    {
++      'name': 'Qwen3 1.7B (Q4_K_M)',
++      'filename': 'qwen3-1.7b-q4_k_m.gguf',
++      'url':
++          'https://huggingface.co/bartowski/Qwen_Qwen3-1.7B-GGUF/resolve/main/Qwen_Qwen3-1.7B-Q4_K_M.gguf',
++      'size': '1.3 GB',
++      'description':
++          'Qwen3 small model with thinking mode, fast on most phones',
++      'template': 'chatml',
++    },
++    {
++      'name': 'Qwen3 4B (Q4_K_M)',
++      'filename': 'qwen3-4b-q4_k_m.gguf',
++      'url':
++          'https://huggingface.co/bartowski/Qwen_Qwen3-4B-GGUF/resolve/main/Qwen_Qwen3-4B-Q4_K_M.gguf',
++      'size': '2.5 GB',
++      'description':
++          'Qwen3 with thinking mode, strong reasoning for its size',
++      'template': 'chatml',
++    },
++    {
++      'name': 'Qwen2.5 Coder 3B Instruct (Q4_K_M)',
++      'filename': 'qwen2.5-coder-3b-instruct-q4_k_m.gguf',
++      'url':
++          'https://huggingface.co/bartowski/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf',
++      'size': '2.1 GB',
++      'description':
++          'Coding assistant, writes and explains code',
++      'template': 'chatml',
++    },
++    {
++      'name': 'Phi-4 Mini Instruct (Q4_K_M)',
++      'filename': 'phi-4-mini-instruct-q4_k_m.gguf',
++      'url':
++          'https://huggingface.co/bartowski/microsoft_Phi-4-mini-instruct-GGUF/resolve/main/microsoft_Phi-4-mini-instruct-Q4_K_M.gguf',
++      'size': '2.5 GB',
++      'description':
++          'Microsoft Phi-4 mini, good at math and reasoning',
++      'template': 'phi',
++    },
++    {
++      'name': 'Hermes 3 Llama 3.2 3B (Q4_K_M)',
++      'filename': 'hermes-3-llama-3.2-3b-q4_k_m.gguf',
++      'url':
++          'https://huggingface.co/NousResearch/Hermes-3-Llama-3.2-3B-GGUF/resolve/main/Hermes-3-Llama-3.2-3B.Q4_K_M.gguf',
++      'size': '2.0 GB',
++      'description':
++          'Nous Hermes 3, follows instructions with few refusals',
++      'template': 'chatml',
++    },
++    {
++      'name': 'Mistral 7B Instruct v0.3 (Q4_K_M)',
++      'filename': 'mistral-7b-instruct-v0.3-q4_k_m.gguf',
++      'url':
++          'https://huggingface.co/bartowski/Mistral-7B-Instruct-v0.3-GGUF/resolve/main/Mistral-7B-Instruct-v0.3-Q4_K_M.gguf',
++      'size': '4.4 GB',
++      'description':
++          'Mistral 7B, needs ~6 GB free RAM or a Phone cluster',
++      'template': 'mistral',
++    },
++    {
++      'name': 'Llama 3.1 8B Instruct (Q4_K_M)',
++      'filename': 'llama-3.1-8b-instruct-q4_k_m.gguf',
++      'url':
++          'https://huggingface.co/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF/resolve/main/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf',
++      'size': '4.9 GB',
++      'description':
++          'Meta Llama 3.1 8B, needs ~7 GB free RAM or a Phone cluster',
++      'template': 'llama3',
++    },
++    {
++      'name': 'DeepSeek R1 Distill Qwen 7B (Q4_K_M)',
++      'filename': 'deepseek-r1-distill-qwen-7b-q4_k_m.gguf',
++      'url':
++          'https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf',
++      'size': '4.7 GB',
++      'description':
++          'DeepSeek R1 reasoning, thinks before answering. Best on a Phone cluster',
++      'template': 'deepseek-r1',
++    },
++    {
++      'name': 'Gemma 3 12B Instruct (Q4_K_M)',
++      'filename': 'gemma-3-12b-it-q4_k_m.gguf',
++      'url':
++          'https://huggingface.co/ggml-org/gemma-3-12b-it-GGUF/resolve/main/gemma-3-12b-it-Q4_K_M.gguf',
++      'size': '7.3 GB',
++      'description':
++          'Google Gemma 3 12B, too big for one phone: run it as a Phone cluster',
++      'template': 'gemma',
++    },
++    {
++      'name': 'Qwen2.5 14B Instruct (Q4_K_M)',
++      'filename': 'qwen2.5-14b-instruct-q4_k_m.gguf',
++      'url':
++          'https://huggingface.co/bartowski/Qwen2.5-14B-Instruct-GGUF/resolve/main/Qwen2.5-14B-Instruct-Q4_K_M.gguf',
++      'size': '9.0 GB',
++      'description':
++          'Qwen2.5 14B, high quality: run it as a Phone cluster (~10 GB free across devices)',
++      'template': 'chatml',
++    },
+     {
+       'name': 'DreamShaper 8 LCM (SD 1.5)',
+       'filename': 'DreamShaper8_LCM.safetensors',
