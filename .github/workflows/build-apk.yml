@@ -29,6 +29,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: 3.38.x
           cache: true
 
       - name: Signing key (saved secret, or a new one)
