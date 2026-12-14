@@ -1,0 +1,21 @@
+name: Inspect release APK
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        required: true
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download "${{ github.event.inputs.tag }}" -R "$GITHUB_REPOSITORY" -p 'app-arm64-v8a-release.apk'
+          unzip -l app-arm64-v8a-release.apk | grep -E 'lib/arm64-v8a/' | awk '{printf "%8.1f MB  %s\n", $1/1e6, $4}'
+          echo "--- exported video functions"
+          unzip -o -q app-arm64-v8a-release.apk 'lib/arm64-v8a/libsd_video.so' -d x && nm -D --defined-only x/lib/arm64-v8a/libsd_video.so | grep -E ' sdv_|create_(animated_webp|webm)' || echo "libsd_video.so MISSING"
+          echo "--- signing certificate"
+          keytool -printcert -jarfile app-arm64-v8a-release.apk | grep -E 'SHA256:|Owner' | head -2
