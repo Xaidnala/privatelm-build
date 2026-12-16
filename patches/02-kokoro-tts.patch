@@ -1,0 +1,699 @@
+diff --git a/android/app/build.gradle.kts b/android/app/build.gradle.kts
+index 38248d1..8578531 100644
+--- a/android/app/build.gradle.kts
++++ b/android/app/build.gradle.kts
+@@ -41,6 +41,8 @@ android {
+             // llama.cpp armv9 (SVE2/SME) CPU variants abort on some phones
+             // (Pixel 8); the loader never picks them, so don't ship them.
+             excludes += setOf("**/libggml-cpu-android_armv9*.so")
++            // Kokoro (sherpa-onnx) brings its own copies of shared runtimes.
++            pickFirsts += setOf("**/libc++_shared.so", "**/libonnxruntime.so")
+         }
+     }
+ 
+diff --git a/lib/services/kokoro_tts_service.dart b/lib/services/kokoro_tts_service.dart
+new file mode 100644
+index 0000000..f8f060d
+--- /dev/null
++++ b/lib/services/kokoro_tts_service.dart
+@@ -0,0 +1,354 @@
++// Kokoro text-to-speech, fully on-device (sherpa-onnx 1.13.x).
++//
++// Voice packs are downloaded once from the sherpa-onnx releases, extracted
++// into app storage, then used to read chat replies aloud. Speech is made in
++// a background isolate, a few sentences at a time, so playback can start
++// before the whole reply is ready.
++
++import 'dart:async';
++import 'dart:convert';
++import 'dart:io';
++import 'dart:isolate';
++
++import 'package:archive/archive_io.dart';
++import 'package:audioplayers/audioplayers.dart';
++import 'package:dio/dio.dart';
++import 'package:flutter/foundation.dart';
++import 'package:path_provider/path_provider.dart';
++import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa;
++
++class KokoroPack {
++  final String id; // also the folder name inside the archive
++  final String name;
++  final String description;
++  final String url;
++  final int sizeMb;
++  const KokoroPack(this.id, this.name, this.description, this.url, this.sizeMb);
++}
++
++const _rel = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models';
++
++const kokoroPacks = <KokoroPack>[
++  KokoroPack('kokoro-int8-en-v0_19', 'Kokoro English (fast)',
++      'Smaller int8 model. Best for most phones.', '$_rel/kokoro-int8-en-v0_19.tar.bz2', 103),
++  KokoroPack('kokoro-en-v0_19', 'Kokoro English (full quality)',
++      'Full model. Slightly better sound, slower and larger.', '$_rel/kokoro-en-v0_19.tar.bz2', 320),
++];
++
++/// Speaker IDs of the Kokoro v0.19 English model, in order.
++const kokoroVoices = <String>[
++  'Heart (US female)', // af
++  'Bella (US female)',
++  'Nicole (US female)',
++  'Sarah (US female)',
++  'Sky (US female)',
++  'Adam (US male)',
++  'Michael (US male)',
++  'Emma (UK female)',
++  'Isabella (UK female)',
++  'George (UK male)',
++  'Lewis (UK male)',
++];
++
++class _TtsJob {
++  final String model;
++  final String voices;
++  final String tokens;
++  final String dataDir;
++  final String text;
++  final int sid;
++  final double speed;
++  final String outWav;
++  const _TtsJob(this.model, this.voices, this.tokens, this.dataDir, this.text,
++      this.sid, this.speed, this.outWav);
++}
++
++String? _synthesize(_TtsJob j) {
++  sherpa.initBindings();
++  final cfg = sherpa.OfflineTtsConfig(
++    model: sherpa.OfflineTtsModelConfig(
++      kokoro: sherpa.OfflineTtsKokoroModelConfig(
++        model: j.model,
++        voices: j.voices,
++        tokens: j.tokens,
++        dataDir: j.dataDir,
++      ),
++      numThreads: 4,
++      debug: false,
++      provider: 'cpu',
++    ),
++    maxNumSenetences: 1,
++  );
++  final tts = sherpa.OfflineTts(cfg);
++  try {
++    final audio = tts.generate(text: j.text, sid: j.sid, speed: j.speed);
++    if (audio.samples.isEmpty) return 'No audio was produced';
++    final ok = sherpa.writeWave(
++        filename: j.outWav, samples: audio.samples, sampleRate: audio.sampleRate);
++    return ok ? null : 'Could not write audio';
++  } finally {
++    tts.free();
++  }
++}
++
++Future<String?> _runJob(_TtsJob job) => Isolate.run(() => _synthesize(job));
++
++Future<void> _extract(String archive, String out) =>
++    Isolate.run(() => extractFileToDisk(archive, out));
++
++/// Removes markdown, code and thinking so only readable prose is spoken.
++String cleanForSpeech(String s) {
++  var t = s;
++  t = t.replaceAll(RegExp(r'<think>[\s\S]*?</think>'), ' ');
++  t = t.replaceAll(RegExp(r'```[\s\S]*?```'), ' (code block) ');
++  t = t.replaceAll(RegExp(r'`([^`]*)`'), r'$1');
++  t = t.replaceAllMapped(RegExp(r'!\[[^\]]*\]\([^)]*\)'), (_) => ' ');
++  t = t.replaceAllMapped(RegExp(r'\[([^\]]+)\]\([^)]*\)'), (m) => m[1]!);
++  t = t.replaceAll(RegExp(r'https?://\S+'), ' link ');
++  t = t.replaceAll(RegExp(r'^\s{0,3}#{1,6}\s*', multiLine: true), '');
++  t = t.replaceAll(RegExp(r'^\s*[-*+]\s+', multiLine: true), '');
++  t = t.replaceAll(RegExp(r'^\s*\|.*\|\s*$', multiLine: true), ' ');
++  t = t.replaceAll(RegExp(r'[*_~>#|]'), ' ');
++  t = t.replaceAll(RegExp(r'\s+'), ' ');
++  return t.trim();
++}
++
++/// Splits text into chunks of whole sentences, the first one short so
++/// speech starts quickly.
++List<String> _chunks(String text) {
++  final sentences = text
++      .split(RegExp(r'(?<=[.!?;:])\s+'))
++      .map((s) => s.trim())
++      .where((s) => s.isNotEmpty)
++      .toList();
++  final out = <String>[];
++  var cur = StringBuffer();
++  for (final s in sentences) {
++    final limit = out.isEmpty ? 160 : 450;
++    if (cur.isNotEmpty && cur.length + s.length + 1 > limit) {
++      out.add(cur.toString());
++      cur = StringBuffer();
++    }
++    if (cur.isNotEmpty) cur.write(' ');
++    cur.write(s);
++  }
++  if (cur.isNotEmpty) out.add(cur.toString());
++  return out;
++}
++
++class KokoroTts {
++  KokoroTts._();
++  static final KokoroTts instance = KokoroTts._();
++
++  final _player = AudioPlayer();
++  final _dio = Dio();
++  CancelToken? _downloadToken;
++
++  /// Id of the message being read aloud, or null.
++  final speakingId = ValueNotifier<String?>(null);
++
++  /// True while the next audio chunk is being made (before it plays).
++  final preparing = ValueNotifier<bool>(false);
++
++  /// packId -> 0..1 while downloading; -1 while extracting.
++  final downloadProgress = ValueNotifier<Map<String, double>>({});
++
++  int voice = 0;
++  double speed = 1.0;
++  String? activePackId;
++  int _session = 0;
++  Completer<void> _stopSignal = Completer<void>();
++  bool _loaded = false;
++
++  Future<Directory> _root() async {
++    final docs = await getApplicationDocumentsDirectory();
++    final d = Directory('${docs.path}/kokoro');
++    if (!d.existsSync()) d.createSync(recursive: true);
++    return d;
++  }
++
++  Future<File> _settingsFile() async => File('${(await _root()).path}/settings.json');
++
++  Future<void> load() async {
++    if (_loaded) return;
++    _loaded = true;
++    try {
++      final f = await _settingsFile();
++      if (f.existsSync()) {
++        final m = jsonDecode(f.readAsStringSync()) as Map<String, dynamic>;
++        voice = (m['voice'] as num?)?.toInt() ?? 0;
++        speed = (m['speed'] as num?)?.toDouble() ?? 1.0;
++        activePackId = m['pack'] as String?;
++      }
++    } catch (_) {}
++    if (activePackId == null || !await isInstalled(activePackId!)) {
++      activePackId = null;
++      for (final p in kokoroPacks) {
++        if (await isInstalled(p.id)) {
++          activePackId = p.id;
++          break;
++        }
++      }
++    }
++  }
++
++  Future<void> saveSettings() async {
++    final f = await _settingsFile();
++    f.writeAsStringSync(jsonEncode({'voice': voice, 'speed': speed, 'pack': activePackId}));
++  }
++
++  Future<Directory> _packDir(String id) async => Directory('${(await _root()).path}/$id');
++
++  Future<bool> isInstalled(String id) async {
++    final d = await _packDir(id);
++    return File('${d.path}/voices.bin').existsSync() &&
++        File('${d.path}/tokens.txt').existsSync() &&
++        Directory('${d.path}/espeak-ng-data').existsSync() &&
++        _findModel(d) != null;
++  }
++
++  String? _findModel(Directory d) {
++    if (!d.existsSync()) return null;
++    for (final e in d.listSync()) {
++      if (e is File && e.path.endsWith('.onnx')) return e.path;
++    }
++    return null;
++  }
++
++  Future<bool> get ready async {
++    await load();
++    return activePackId != null && await isInstalled(activePackId!);
++  }
++
++  /// Downloads and extracts a voice pack. Returns null on success, or an error.
++  Future<String?> download(KokoroPack p) async {
++    final root = await _root();
++    final archive = '${root.path}/${p.id}.tar.bz2';
++    final part = '$archive.part';
++    _downloadToken = CancelToken();
++    _setProgress(p.id, 0);
++    try {
++      await _dio.download(p.url, part, cancelToken: _downloadToken,
++          onReceiveProgress: (got, total) {
++        final t = total > 0 ? total : p.sizeMb * 1e6;
++        _setProgress(p.id, (got / t).clamp(0, 1).toDouble());
++      });
++      File(part).renameSync(archive);
++      _setProgress(p.id, -1);
++      await _extract(archive, root.path);
++      try {
++        File(archive).deleteSync();
++      } catch (_) {}
++      if (!await isInstalled(p.id)) return 'The voice pack did not unpack correctly';
++      activePackId = p.id;
++      await saveSettings();
++      return null;
++    } catch (e) {
++      try {
++        File(part).deleteSync();
++      } catch (_) {}
++      try {
++        File(archive).deleteSync();
++      } catch (_) {}
++      if (e is DioException && CancelToken.isCancel(e)) return 'Cancelled';
++      return 'Download failed: $e';
++    } finally {
++      _clearProgress(p.id);
++      _downloadToken = null;
++    }
++  }
++
++  void cancelDownload() => _downloadToken?.cancel();
++
++  Future<void> delete(String id) async {
++    final d = await _packDir(id);
++    if (d.existsSync()) d.deleteSync(recursive: true);
++    if (activePackId == id) {
++      activePackId = null;
++      _loaded = false;
++      await load();
++      await saveSettings();
++    }
++  }
++
++  void _setProgress(String id, double v) {
++    downloadProgress.value = {...downloadProgress.value, id: v};
++  }
++
++  void _clearProgress(String id) {
++    final m = {...downloadProgress.value}..remove(id);
++    downloadProgress.value = m;
++  }
++
++  /// Reads [text] aloud. Calling it again for the same [id] stops it.
++  /// Returns an error message, or null.
++  Future<String?> speak(String id, String text) async {
++    if (speakingId.value == id) {
++      await stop();
++      return null;
++    }
++    await stop();
++    if (!await ready) return 'no-model';
++
++    final clean = cleanForSpeech(text);
++    if (clean.isEmpty) return 'Nothing to read';
++    final chunks = _chunks(clean);
++    final session = ++_session;
++    _stopSignal = Completer<void>();
++    speakingId.value = id;
++
++    final dir = await _packDir(activePackId!);
++    final model = _findModel(dir)!;
++    final tmp = await getTemporaryDirectory();
++
++    Future<String?> make(int i) {
++      final job = _TtsJob(model, '${dir.path}/voices.bin', '${dir.path}/tokens.txt',
++          '${dir.path}/espeak-ng-data', chunks[i], voice, speed,
++          '${tmp.path}/kokoro_${session}_$i.wav');
++      return _runJob(job);
++    }
++
++    String? error;
++    try {
++      preparing.value = true;
++      Future<String?> next = make(0);
++      for (var i = 0; i < chunks.length; i++) {
++        final err = await next;
++        if (session != _session) return null;
++        if (err != null) {
++          error = err;
++          break;
++        }
++        if (i + 1 < chunks.length) next = make(i + 1);
++        final wav = '${tmp.path}/kokoro_${session}_$i.wav';
++        preparing.value = false;
++        final done = _player.onPlayerComplete.first;
++        await _player.play(DeviceFileSource(wav));
++        await Future.any([done, _stopSignal.future]);
++        try {
++          File(wav).deleteSync();
++        } catch (_) {}
++        if (session != _session) return null;
++        preparing.value = true;
++      }
++    } catch (e) {
++      error = 'Speech failed: $e';
++    } finally {
++      if (session == _session) {
++        speakingId.value = null;
++        preparing.value = false;
++      }
++    }
++    return error;
++  }
++
++  Future<void> stop() async {
++    _session++;
++    if (!_stopSignal.isCompleted) _stopSignal.complete();
++    speakingId.value = null;
++    preparing.value = false;
++    try {
++      await _player.stop();
++    } catch (_) {}
++  }
++}
+diff --git a/lib/views/kokoro_view.dart b/lib/views/kokoro_view.dart
+new file mode 100644
+index 0000000..1d79ee6
+--- /dev/null
++++ b/lib/views/kokoro_view.dart
+@@ -0,0 +1,203 @@
++// Settings → Read aloud (Kokoro): voice pack downloads, voice and speed.
++
++import 'package:flutter/material.dart';
++
++import '../services/kokoro_tts_service.dart';
++
++class KokoroView extends StatefulWidget {
++  const KokoroView({super.key});
++
++  @override
++  State<KokoroView> createState() => _KokoroViewState();
++}
++
++class _KokoroViewState extends State<KokoroView> {
++  final tts = KokoroTts.instance;
++  final Map<String, bool> _installed = {};
++  bool _loading = true;
++
++  @override
++  void initState() {
++    super.initState();
++    _refresh();
++  }
++
++  Future<void> _refresh() async {
++    await tts.load();
++    for (final p in kokoroPacks) {
++      _installed[p.id] = await tts.isInstalled(p.id);
++    }
++    if (mounted) setState(() => _loading = false);
++  }
++
++  Future<void> _download(KokoroPack p) async {
++    final err = await tts.download(p);
++    if (!mounted) return;
++    if (err != null && err != 'Cancelled') {
++      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
++    }
++    await _refresh();
++  }
++
++  Future<void> _delete(KokoroPack p) async {
++    await tts.stop();
++    await tts.delete(p.id);
++    await _refresh();
++  }
++
++  Future<void> _test() async {
++    final err = await tts.speak('kokoro-test',
++        'Hello! This is ${kokoroVoices[tts.voice].split(' ').first}, reading your replies aloud, right here on your phone.');
++    if (err != null && mounted) {
++      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
++          content: Text(err == 'no-model' ? 'Download a voice pack first' : err)));
++    }
++  }
++
++  @override
++  void dispose() {
++    tts.stop();
++    super.dispose();
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = Theme.of(context);
++    final anyInstalled = _installed.values.any((v) => v);
++    return Scaffold(
++      appBar: AppBar(title: const Text('Read aloud (Kokoro)')),
++      body: _loading
++          ? const Center(child: CircularProgressIndicator())
++          : ValueListenableBuilder<Map<String, double>>(
++              valueListenable: tts.downloadProgress,
++              builder: (context, progress, _) => ListView(
++                padding: const EdgeInsets.all(16),
++                children: [
++                  Text(
++                    'Kokoro reads AI replies aloud with a natural voice. It runs fully on '
++                    'this phone, works offline and nothing is sent anywhere. Tap the '
++                    'speaker under any reply to start or stop.',
++                    style: theme.textTheme.bodySmall,
++                  ),
++                  const SizedBox(height: 16),
++                  Text('Voice pack', style: theme.textTheme.titleMedium),
++                  const SizedBox(height: 8),
++                  for (final p in kokoroPacks) _packTile(p, progress[p.id], theme),
++                  if (anyInstalled) ...[
++                    const SizedBox(height: 20),
++                    Text('Voice', style: theme.textTheme.titleMedium),
++                    const SizedBox(height: 8),
++                    DropdownButtonFormField<int>(
++                      value: tts.voice.clamp(0, kokoroVoices.length - 1),
++                      decoration: const InputDecoration(border: OutlineInputBorder()),
++                      items: [
++                        for (var i = 0; i < kokoroVoices.length; i++)
++                          DropdownMenuItem(value: i, child: Text(kokoroVoices[i])),
++                      ],
++                      onChanged: (v) {
++                        setState(() => tts.voice = v ?? 0);
++                        tts.saveSettings();
++                      },
++                    ),
++                    const SizedBox(height: 16),
++                    Text('Speed: ${tts.speed.toStringAsFixed(1)}×',
++                        style: theme.textTheme.titleSmall),
++                    Slider(
++                      value: tts.speed,
++                      min: 0.6,
++                      max: 1.6,
++                      divisions: 10,
++                      label: '${tts.speed.toStringAsFixed(1)}×',
++                      onChanged: (v) => setState(() => tts.speed = v),
++                      onChangeEnd: (_) => tts.saveSettings(),
++                    ),
++                    const SizedBox(height: 8),
++                    ValueListenableBuilder<String?>(
++                      valueListenable: tts.speakingId,
++                      builder: (context, speaking, _) => FilledButton.icon(
++                        icon: Icon(speaking == 'kokoro-test'
++                            ? Icons.stop_rounded
++                            : Icons.volume_up_rounded),
++                        label: Text(speaking == 'kokoro-test' ? 'Stop' : 'Test voice'),
++                        onPressed: _test,
++                      ),
++                    ),
++                  ],
++                  const SizedBox(height: 32),
++                ],
++              ),
++            ),
++    );
++  }
++
++  Widget _packTile(KokoroPack p, double? progress, ThemeData theme) {
++    final installed = _installed[p.id] ?? false;
++    final active = tts.activePackId == p.id;
++    final busy = progress != null;
++    return Card(
++      margin: const EdgeInsets.only(bottom: 8),
++      shape: RoundedRectangleBorder(
++        borderRadius: BorderRadius.circular(12),
++        side: BorderSide(
++          color: active ? theme.colorScheme.primary : theme.dividerColor,
++          width: active ? 2 : 1,
++        ),
++      ),
++      child: InkWell(
++        borderRadius: BorderRadius.circular(12),
++        onTap: installed && !active
++            ? () async {
++                await tts.stop();
++                setState(() => tts.activePackId = p.id);
++                await tts.saveSettings();
++              }
++            : null,
++        child: Padding(
++          padding: const EdgeInsets.all(12),
++          child: Column(
++            crossAxisAlignment: CrossAxisAlignment.start,
++            children: [
++              Row(children: [
++                Expanded(child: Text(p.name, style: theme.textTheme.titleSmall)),
++                if (active)
++                  Icon(Icons.check_circle, color: theme.colorScheme.primary, size: 20),
++              ]),
++              const SizedBox(height: 4),
++              Text(p.description, style: theme.textTheme.bodySmall),
++              const SizedBox(height: 4),
++              Text(
++                busy
++                    ? (progress < 0
++                        ? 'Unpacking…'
++                        : 'Downloading ${(progress * 100).toStringAsFixed(0)}%')
++                    : installed
++                        ? (active ? 'In use' : 'Downloaded · tap to use')
++                        : '${p.sizeMb} MB download',
++                style: theme.textTheme.bodySmall,
++              ),
++              if (busy) ...[
++                const SizedBox(height: 6),
++                LinearProgressIndicator(value: progress < 0 ? null : progress),
++              ],
++              Align(
++                alignment: Alignment.centerRight,
++                child: busy
++                    ? (progress >= 0
++                        ? TextButton(
++                            onPressed: tts.cancelDownload, child: const Text('Cancel'))
++                        : const SizedBox(height: 36))
++                    : installed
++                        ? TextButton(onPressed: () => _delete(p), child: const Text('Delete'))
++                        : TextButton(
++                            onPressed: tts.downloadProgress.value.isEmpty
++                                ? () => _download(p)
++                                : null,
++                            child: const Text('Download')),
++              ),
++            ],
++          ),
++        ),
++      ),
++    );
++  }
++}
+diff --git a/lib/views/settings_view.dart b/lib/views/settings_view.dart
+index 6d1d09f..0dcbe95 100644
+--- a/lib/views/settings_view.dart
++++ b/lib/views/settings_view.dart
+@@ -13,6 +13,7 @@ import '../services/device_info_native.dart' as platform_info;
+ import '../ffi/sd_ffi_bindings.dart';
+ import '../services/cluster_service.dart';
+ import 'cluster_view.dart';
++import 'kokoro_view.dart';
+ import 'log_view.dart';
+ import '../core/haptics.dart';
+ 
+@@ -126,6 +127,12 @@ class SettingsView extends GetView<SettingsController> {
+                   chevron: true,
+                   onTap: () => Get.to(() => const ClusterView()),
+                 ),
++              AppRow(
++                icon: Icons.record_voice_over_outlined,
++                title: 'Read aloud (Kokoro)',
++                chevron: true,
++                onTap: () => Get.to(() => const KokoroView()),
++              ),
+             ]),
+             const SectionHeader('About'),
+             AppGroup(dividerIndent: 60, children: [
+diff --git a/lib/widgets/chat_bubble.dart b/lib/widgets/chat_bubble.dart
+index 78cfcb9..799c360 100644
+--- a/lib/widgets/chat_bubble.dart
++++ b/lib/widgets/chat_bubble.dart
+@@ -8,6 +8,8 @@ import 'attachment_preview.dart';
+ import 'image_viewer.dart';
+ import 'thought_disclosure.dart';
+ import '../core/haptics.dart';
++import '../services/kokoro_tts_service.dart';
++import '../views/kokoro_view.dart';
+ 
+ class ChatBubble extends StatelessWidget {
+   final ChatMessage message;
+@@ -147,6 +149,8 @@ class ChatBubble extends StatelessWidget {
+             child: Row(children: [
+               if (answerContent.isNotEmpty)
+                 _CopyButton(text: answerContent, color: muted),
++              if (answerContent.isNotEmpty)
++                _SpeakButton(id: message.id, text: answerContent, color: muted),
+               if (meta.isNotEmpty) ...[
+                 const SizedBox(width: 6),
+                 Text(meta.join(' · '),
+@@ -384,3 +388,56 @@ class _CopyButtonState extends State<_CopyButton> {
+     );
+   }
+ }
++
++/// Reads the reply aloud with Kokoro (on-device). Tap again to stop.
++class _SpeakButton extends StatelessWidget {
++  final String id;
++  final String text;
++  final Color color;
++  const _SpeakButton({required this.id, required this.text, required this.color});
++
++  Future<void> _tap(BuildContext context) async {
++    Haptics.lightImpact();
++    final err = await KokoroTts.instance.speak(id, text);
++    if (!context.mounted || err == null) return;
++    if (err == 'no-model') {
++      Navigator.of(context)
++          .push(MaterialPageRoute(builder: (_) => const KokoroView()));
++    } else {
++      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
++    }
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final tts = KokoroTts.instance;
++    return ValueListenableBuilder<String?>(
++      valueListenable: tts.speakingId,
++      builder: (context, speaking, _) {
++        final active = speaking == id;
++        return Tooltip(
++          message: active ? 'Stop reading' : 'Read aloud',
++          child: InkResponse(
++            onTap: () => _tap(context),
++            radius: 18,
++            child: Padding(
++              padding: const EdgeInsets.all(6),
++              child: active
++                  ? ValueListenableBuilder<bool>(
++                      valueListenable: tts.preparing,
++                      builder: (context, prep, _) => prep
++                          ? SizedBox(
++                              width: 16,
++                              height: 16,
++                              child: CircularProgressIndicator(
++                                  strokeWidth: 1.6, color: color))
++                          : Icon(Icons.stop_rounded, size: 16, color: color),
++                    )
++                  : Icon(Icons.volume_up_rounded, size: 16, color: color),
++            ),
++          ),
++        );
++      },
++    );
++  }
++}
+diff --git a/pubspec.yaml b/pubspec.yaml
+index f9153ce..7b8b017 100644
+--- a/pubspec.yaml
++++ b/pubspec.yaml
+@@ -63,6 +63,8 @@ dependencies:
+   gal: ^2.3.2
+   syncfusion_flutter_pdf: ^33.2.6
+   speech_to_text: ^7.0.0
++  sherpa_onnx: 1.13.8
++  audioplayers: ^6.1.0
+   firebase_crashlytics: ^4.3.10
+   package_info_plus: ^9.0.1
+   device_info_plus: ^12.4.0
