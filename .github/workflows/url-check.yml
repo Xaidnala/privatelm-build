@@ -1,0 +1,19 @@
+name: Check URLs
+on:
+  workflow_dispatch:
+    inputs:
+      urls:
+        required: true
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          for u in ${{ github.event.inputs.urls }}; do
+            h=$(curl -s -L -I "$u")
+            code=$(echo "$h" | grep -i '^HTTP' | tail -1 | awk '{print $2}')
+            size=$(echo "$h" | grep -i '^content-length' | tail -1 | tr -d '\r' | awk '{printf "%.0f MB", $2/1e6}')
+            echo "RESULT $code $size $u"
+          done
+          echo "LATEST sherpa_onnx: $(curl -s https://pub.dev/api/packages/sherpa_onnx | python3 -c 'import json,sys;print(json.load(sys.stdin)["latest"]["version"])')"
+          echo "LATEST audioplayers: $(curl -s https://pub.dev/api/packages/audioplayers | python3 -c 'import json,sys;print(json.load(sys.stdin)["latest"]["version"])')"
