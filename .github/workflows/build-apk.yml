@@ -15,6 +15,9 @@ on:
       skip_patch:
         description: "Skip patches whose name contains this text"
         default: ""
+      prerelease:
+        description: "Mark as pre-release (the in-app updater ignores it)"
+        default: "false"
       key_run_id:
         description: "Earlier build run whose signing key to reuse (if no KEYSTORE_BASE64 secret)"
         default: "49245088651"
@@ -150,4 +153,5 @@ jobs:
           gh release delete "$TAG" -R "$GITHUB_REPOSITORY" -y --cleanup-tag 2>/dev/null || true
           gh release create "$TAG" app/build/app/outputs/flutter-apk/*.apk \
             -R "$GITHUB_REPOSITORY" --title "PrivateLM $TAG" \
+            $( [ "${{ github.event.inputs.prerelease }}" = "true" ] && echo --prerelease ) \
             --notes "Built from orailnoor/cross-platform-llm-client ${{ github.event.inputs.ref || '1.0.7-cluster' }} with the patches in /patches. Install app-arm64-v8a-release.apk."

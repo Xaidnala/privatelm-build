@@ -1,0 +1,99 @@
+diff --git a/lib/controllers/server_controller.dart b/lib/controllers/server_controller.dart
+index c25cae1..81ba7cc 100644
+--- a/lib/controllers/server_controller.dart
++++ b/lib/controllers/server_controller.dart
+@@ -8,6 +8,7 @@ import 'package:get/get.dart';
+ import '../core/constants.dart';
+ import '../core/ui.dart';
+ import '../services/app_log_service.dart';
++import '../services/kokoro_tts_service.dart';
+ import '../services/hive_service.dart';
+ import '../services/inference_service.dart';
+ import '../services/cluster_service.dart';
+@@ -71,8 +72,10 @@ class ServerController extends GetxController {
+   Future<void> startServer() async {
+     if (isRunning.value || isStarting.value) return;
+     lastError.value = null;
+-    if (!hasLocalModel) {
+-      lastError.value = 'Load a local GGUF or LiteRT-LM model first.';
++    final speechReady = await KokoroTts.instance.ready;
++    if (!hasLocalModel && !speechReady) {
++      lastError.value =
++          'Load a text model, or download a Kokoro voice pack in Settings > Read aloud.';
+       showToast('Server not started', lastError.value!,
+           tone: ToastTone.warning);
+       return;
+@@ -91,7 +94,9 @@ class ServerController extends GetxController {
+       );
+       localUrl.value = _server.localUrl;
+       isRunning.value = true;
+-      serverStatus.value = 'Server running';
++      serverStatus.value = hasLocalModel
++          ? 'Server running'
++          : 'Server running · speech only (Kokoro)';
+       if (allowNetwork.value && Get.isRegistered<ClusterService>()) {
+         Get.find<ClusterService>().serving.value = true;
+       }
+diff --git a/lib/core/constants.dart b/lib/core/constants.dart
+index dedef2e..df3455c 100644
+--- a/lib/core/constants.dart
++++ b/lib/core/constants.dart
+@@ -60,7 +60,7 @@ class AppConstants {
+   static const String keySkippedUpdateVersion = 'skipped_update_version';
+ 
+   /// GitHub repository whose releases ship the Android APKs.
+-  static const String githubRepo = 'orailnoor/cross-platform-llm-client';
++  static const String githubRepo = 'Xaidnala/privatelm-build';
+   static const String keyServerApiKey = 'server_api_key';
+   static const String keyServerUseApiKey = 'server_use_api_key';
+   static const String keyServerAllowNetwork = 'server_allow_network';
+diff --git a/lib/views/server_view.dart b/lib/views/server_view.dart
+index 3129b70..6879e3b 100644
+--- a/lib/views/server_view.dart
++++ b/lib/views/server_view.dart
+@@ -44,7 +44,7 @@ class ServerView extends GetView<ServerController> {
+                 title: controller.modelName,
+                 subtitle: controller.hasLocalModel
+                     ? 'Loaded on this device'
+-                    : 'Load a GGUF or LiteRT-LM model to serve it',
++                    : 'No text model: the server can still run for Kokoro speech',
+                 trailing: controller.hasLocalModel
+                     ? AppTag('Ready', color: t.green)
+                     : AppTag('Not loaded', color: t.orange),
+@@ -203,7 +203,7 @@ class _StatusHero extends StatelessWidget {
+       title = 'Stopped';
+       meta = controller.hasLocalModel
+           ? 'Expose ${controller.modelName} as an OpenAI-compatible API'
+-          : 'Expose a local model as an OpenAI-compatible API';
++          : 'Start for Kokoro speech, or load a model for chat too';
+     }
+ 
+     return AppCard(
+diff --git a/lib/views/settings_view.dart b/lib/views/settings_view.dart
+index 0dcbe95..866cbd4 100644
+--- a/lib/views/settings_view.dart
++++ b/lib/views/settings_view.dart
+@@ -159,8 +159,8 @@ class SettingsView extends GetView<SettingsController> {
+                 ),
+                 title: 'PrivateLM',
+                 subtitle: controller.appVersion.value.isEmpty
+-                    ? 'by orailnoor & techjarves'
+-                    : 'Version ${controller.appVersion.value} · by orailnoor & techjarves',
++                    ? 'by Diaz'
++                    : 'Version ${controller.appVersion.value} · by Diaz',
+               ),
+             ]),
+           ],
+diff --git a/pubspec.yaml b/pubspec.yaml
+index 7b8b017..7a04e47 100644
+--- a/pubspec.yaml
++++ b/pubspec.yaml
+@@ -1,7 +1,7 @@
+ name: privatelm
+ description: AI Chat — Local/Cloud LLM Assistant
+ publish_to: "none"
+-version: 1.0.7+7
++version: 1.0.8+8
+ 
+ environment:
+   sdk: ">=3.3.0 <4.0.0"
