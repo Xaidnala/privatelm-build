@@ -13,10 +13,10 @@ index 38248d1..8578531 100644
  
 diff --git a/lib/services/kokoro_tts_service.dart b/lib/services/kokoro_tts_service.dart
 new file mode 100644
-index 0000000..f8f060d
+index 0000000..144cdf9
 --- /dev/null
 +++ b/lib/services/kokoro_tts_service.dart
-@@ -0,0 +1,354 @@
+@@ -0,0 +1,473 @@
 +// Kokoro text-to-speech, fully on-device (sherpa-onnx 1.13.x).
 +//
 +// Voice packs are downloaded once from the sherpa-onnx releases, extracted
@@ -28,6 +28,7 @@ index 0000000..f8f060d
 +import 'dart:convert';
 +import 'dart:io';
 +import 'dart:isolate';
++import 'dart:typed_data';
 +
 +import 'package:archive/archive_io.dart';
 +import 'package:audioplayers/audioplayers.dart';
@@ -56,7 +57,7 @@ index 0000000..f8f060d
 +
 +/// Speaker IDs of the Kokoro v0.19 English model, in order.
 +const kokoroVoices = <String>[
-+  'Heart (US female)', // af
++  'Default (US female)', // af
 +  'Bella (US female)',
 +  'Nicole (US female)',
 +  'Sarah (US female)',
@@ -68,6 +69,33 @@ index 0000000..f8f060d
 +  'George (UK male)',
 +  'Lewis (UK male)',
 +];
++
++/// Kokoro v0.19 voice ids, in speaker order, plus friendly and OpenAI aliases.
++const _voiceIds = <String>[
++  'af', 'af_bella', 'af_nicole', 'af_sarah', 'af_sky', 'am_adam', 'am_michael',
++  'bf_emma', 'bf_isabella', 'bm_george', 'bm_lewis',
++];
++const _voiceAliases = <String, int>{
++  'default': 0, 'bella': 1, 'nicole': 2, 'sarah': 3, 'sky': 4, 'adam': 5,
++  'michael': 6, 'emma': 7, 'isabella': 8, 'george': 9, 'lewis': 10,
++  // OpenAI voice names
++  'alloy': 0, 'nova': 1, 'shimmer': 4, 'echo': 5, 'onyx': 6, 'fable': 9,
++};
++
++/// Speaker id for a voice name or number, or null if unknown.
++int? kokoroVoiceId(Object? v) {
++  if (v == null) return null;
++  if (v is num) return v.toInt().clamp(0, _voiceIds.length - 1);
++  final s = v.toString().trim().toLowerCase();
++  if (s.isEmpty) return null;
++  final n = int.tryParse(s);
++  if (n != null) return n.clamp(0, _voiceIds.length - 1);
++  final i = _voiceIds.indexOf(s);
++  if (i >= 0) return i;
++  return _voiceAliases[s];
++}
++
++List<String> get kokoroVoiceNames => _voiceIds;
 +
 +class _TtsJob {
 +  final String model;
@@ -109,6 +137,63 @@ index 0000000..f8f060d
 +    tts.free();
 +  }
 +}
++
++class _LongJob {
++  final String model;
++  final String voices;
++  final String tokens;
++  final String dataDir;
++  final List<String> chunks;
++  final int sid;
++  final double speed;
++  final String outWav;
++  const _LongJob(this.model, this.voices, this.tokens, this.dataDir, this.chunks,
++      this.sid, this.speed, this.outWav);
++}
++
++/// Returns null on success, or an error message.
++String? _synthesizeLong(_LongJob j) {
++  sherpa.initBindings();
++  final tts = sherpa.OfflineTts(sherpa.OfflineTtsConfig(
++    model: sherpa.OfflineTtsModelConfig(
++      kokoro: sherpa.OfflineTtsKokoroModelConfig(
++        model: j.model,
++        voices: j.voices,
++        tokens: j.tokens,
++        dataDir: j.dataDir,
++      ),
++      numThreads: 4,
++      debug: false,
++      provider: 'cpu',
++    ),
++    maxNumSenetences: 1,
++  ));
++  try {
++    final parts = <Float32List>[];
++    var total = 0;
++    var rate = 24000;
++    for (final c in j.chunks) {
++      final a = tts.generate(text: c, sid: j.sid, speed: j.speed);
++      if (a.samples.isEmpty) continue;
++      rate = a.sampleRate;
++      parts.add(a.samples);
++      total += a.samples.length;
++    }
++    if (total == 0) return 'No audio was produced';
++    final all = Float32List(total);
++    var o = 0;
++    for (final p in parts) {
++      all.setAll(o, p);
++      o += p.length;
++    }
++    final ok = sherpa.writeWave(filename: j.outWav, samples: all, sampleRate: rate);
++    return ok ? null : 'Could not write audio';
++  } finally {
++    tts.free();
++  }
++}
++
++Future<String?> _runLong(_LongJob job) => Isolate.run(() => _synthesizeLong(job));
 +
 +Future<String?> _runJob(_TtsJob job) => Isolate.run(() => _synthesize(job));
 +
@@ -361,6 +446,40 @@ index 0000000..f8f060d
 +    return error;
 +  }
 +
++  Future<void> _apiQueue = Future.value();
++
++  /// Makes speech for [text] into a WAV file (used by the API server).
++  /// Requests run one at a time. Throws a [StateError] with a readable message.
++  Future<File> synthesizeToFile(String text, {int? voiceId, double? speed}) {
++    final run = _apiQueue.then((_) => _synthesizeToFile(text, voiceId, speed));
++    _apiQueue = run.then((_) {}, onError: (_) {});
++    return run;
++  }
++
++  Future<File> _synthesizeToFile(String text, int? voiceId, double? sp) async {
++    if (!await ready) {
++      throw StateError('No Kokoro voice pack on this phone. Download one in '
++          'Settings > Read aloud (Kokoro).');
++    }
++    final clean = cleanForSpeech(text);
++    if (clean.isEmpty) throw StateError('Nothing to read');
++    final dir = await _packDir(activePackId!);
++    final tmp = await getTemporaryDirectory();
++    final out = '${tmp.path}/kokoro_api_${DateTime.now().microsecondsSinceEpoch}.wav';
++    final err = await _runLong(_LongJob(
++      _findModel(dir)!,
++      '${dir.path}/voices.bin',
++      '${dir.path}/tokens.txt',
++      '${dir.path}/espeak-ng-data',
++      _chunks(clean),
++      voiceId ?? voice,
++      (sp ?? speed).clamp(0.5, 2.0).toDouble(),
++      out,
++    ));
++    if (err != null) throw StateError(err);
++    return File(out);
++  }
++
 +  Future<void> stop() async {
 +    _session++;
 +    if (!_stopSignal.isCompleted) _stopSignal.complete();
@@ -371,6 +490,98 @@ index 0000000..f8f060d
 +    } catch (_) {}
 +  }
 +}
+diff --git a/lib/services/openai_server_service_io.dart b/lib/services/openai_server_service_io.dart
+index 19ef9c0..99dfb15 100644
+--- a/lib/services/openai_server_service_io.dart
++++ b/lib/services/openai_server_service_io.dart
+@@ -10,6 +10,7 @@ import 'package:path_provider/path_provider.dart';
+ import '../controllers/settings_controller.dart';
+ import '../core/constants.dart';
+ import 'inference_service.dart';
++import 'kokoro_tts_service.dart';
+ 
+ class OpenAiServerService {
+   HttpServer? _server;
+@@ -120,6 +121,10 @@ class OpenAiServerService {
+         await _handleCompletions(request);
+         return;
+       }
++      if (request.method == 'POST' && path == '/v1/audio/speech') {
++        await _handleSpeech(request);
++        return;
++      }
+ 
+       await _json(request, {'error': 'Not found'}, status: HttpStatus.notFound);
+     } catch (error) {
+@@ -173,6 +178,60 @@ class OpenAiServerService {
+     });
+   }
+ 
++  /// OpenAI-compatible text to speech with on-device Kokoro.
++  /// Body: {"input": "...", "voice": "bella" | 1, "speed": 1.0}
++  /// Returns 16-bit mono WAV (24 kHz), whatever response_format says.
++  Future<void> _handleSpeech(HttpRequest request) async {
++    final body = await _readJson(request);
++    final input = (body['input'] ?? '').toString();
++    if (input.trim().isEmpty) {
++      await _json(request, {'error': 'input is required'},
++          status: HttpStatus.badRequest);
++      return;
++    }
++    if (input.length > 100000) {
++      await _json(request, {'error': 'input is too long (max 100000 characters)'},
++          status: HttpStatus.requestEntityTooLarge);
++      return;
++    }
++    final voiceId = kokoroVoiceId(body['voice']);
++    if (body['voice'] != null && voiceId == null) {
++      await _json(request, {
++        'error': 'Unknown voice "${body['voice']}"',
++        'voices': kokoroVoiceNames,
++      }, status: HttpStatus.badRequest);
++      return;
++    }
++    final speed = (body['speed'] as num?)?.toDouble();
++    final started = DateTime.now();
++    _onLog?.call('Speech: ${input.length} chars');
++    File wav;
++    try {
++      wav = await KokoroTts.instance
++          .synthesizeToFile(input, voiceId: voiceId, speed: speed);
++    } on StateError catch (e) {
++      await _json(request, {'error': e.message},
++          status: HttpStatus.serviceUnavailable);
++      return;
++    }
++    try {
++      final len = await wav.length();
++      final res = request.response;
++      res.statusCode = HttpStatus.ok;
++      res.headers.contentType = ContentType('audio', 'wav');
++      res.headers.contentLength = len;
++      await res.addStream(wav.openRead());
++      await res.close();
++      _onLog?.call('Speech done in '
++          '${DateTime.now().difference(started).inSeconds}s '
++          '(${(len / 1e6).toStringAsFixed(1)} MB)');
++    } finally {
++      try {
++        await wav.delete();
++      } catch (_) {}
++    }
++  }
++
+   Future<void> _handleCapabilities(HttpRequest request) async {
+     final inference = Get.find<InferenceService>();
+     final hasModel = inference.isModelLoaded.value;
+@@ -189,6 +248,7 @@ class OpenAiServerService {
+         'audio': isLiteRt,
+         'streaming': hasModel,
+         'gguf': hasModel && !isLiteRt,
++        'speech': await KokoroTts.instance.ready,
+       },
+     });
+   }
 diff --git a/lib/views/kokoro_view.dart b/lib/views/kokoro_view.dart
 new file mode 100644
 index 0000000..1d79ee6
@@ -580,6 +791,24 @@ index 0000000..1d79ee6
 +    );
 +  }
 +}
+diff --git a/lib/views/server_view.dart b/lib/views/server_view.dart
+index a29bcca..3129b70 100644
+--- a/lib/views/server_view.dart
++++ b/lib/views/server_view.dart
+@@ -145,6 +145,13 @@ class ServerView extends GetView<ServerController> {
+                     'curl ${controller.baseUrl}/v1/chat/completions \\\n  -H "Content-Type: application/json"${_authHeader()} \\\n  -d \'{"model":"${controller.inference.loadedModelName.value}","messages":[{"role":"user","content":"Hello"}]}\'',
+               ),
+               const SizedBox(height: 12),
++              _CodeBlock(
++                title: 'Text to speech (Kokoro, returns WAV)',
++                lang: 'curl',
++                code:
++                    'curl ${controller.baseUrl}/v1/audio/speech \\\n  -H "Content-Type: application/json"${_authHeader()} \\\n  -d \'{"input":"Hello from my phone","voice":"bella","speed":1.0}\' \\\n  -o speech.wav',
++              ),
++              const SizedBox(height: 12),
+               _CodeBlock(
+                 title: 'OpenAI SDK',
+                 lang: 'python',
 diff --git a/lib/views/settings_view.dart b/lib/views/settings_view.dart
 index 6d1d09f..0dcbe95 100644
 --- a/lib/views/settings_view.dart
