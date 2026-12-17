@@ -1,0 +1,456 @@
+diff --git a/lib/services/cluster_service.dart b/lib/services/cluster_service.dart
+index 3bc663b..ed17623 100644
+--- a/lib/services/cluster_service.dart
++++ b/lib/services/cluster_service.dart
+@@ -13,6 +13,7 @@ import '../core/constants.dart';
+ import '../core/ui.dart';
+ import 'app_log_service.dart';
+ import 'hive_service.dart';
++import 'speech_cluster_service.dart';
+ 
+ /// What this phone does in a phone cluster.
+ enum ClusterRole {
+@@ -114,7 +115,10 @@ class ClusterService extends GetxService {
+         DeviceInfoPlugin().androidInfo.then((info) => deviceName = info.model);
+       }
+       refreshWorkerStatus().then((_) {
+-        if (worker.value.running) _watchWorker();
++        if (worker.value.running) {
++          _watchWorker();
++          SpeechWorkerServer.instance.start();
++        }
+       });
+       // A worker runs at full speed only while PrivateLM is on screen (it
+       // borrows the app's priority), so keep the screen on while sharing.
+@@ -183,6 +187,7 @@ class ClusterService extends GetxService {
+     _workerRequested.value = true;
+     worker.value = const ClusterWorkerStatus(state: 'starting');
+     await LlamaCluster.startWorker();
++    await SpeechWorkerServer.instance.start();
+     _watchWorker();
+   }
+ 
+@@ -190,6 +195,7 @@ class ClusterService extends GetxService {
+     _workerRequested.value = false;
+     _statusTimer?.cancel();
+     await LlamaCluster.stopWorker();
++    await SpeechWorkerServer.instance.stop();
+     await Future.delayed(const Duration(milliseconds: 600));
+     await refreshWorkerStatus();
+   }
+@@ -205,6 +211,7 @@ class ClusterService extends GetxService {
+       // Give the service a few seconds to come up before calling it stopped.
+       if (!s.running && !s.starting && ++checks > 3) {
+         _workerRequested.value = false;
++        unawaited(SpeechWorkerServer.instance.stop());
+         _statusTimer?.cancel();
+       }
+     });
+diff --git a/lib/services/openai_server_service_io.dart b/lib/services/openai_server_service_io.dart
+index 99dfb15..1c6a752 100644
+--- a/lib/services/openai_server_service_io.dart
++++ b/lib/services/openai_server_service_io.dart
+@@ -11,6 +11,7 @@ import '../controllers/settings_controller.dart';
+ import '../core/constants.dart';
+ import 'inference_service.dart';
+ import 'kokoro_tts_service.dart';
++import 'speech_cluster_service.dart';
+ 
+ class OpenAiServerService {
+   HttpServer? _server;
+@@ -207,8 +208,8 @@ class OpenAiServerService {
+     _onLog?.call('Speech: ${input.length} chars');
+     File wav;
+     try {
+-      wav = await KokoroTts.instance
+-          .synthesizeToFile(input, voiceId: voiceId, speed: speed);
++      wav = await SpeechCluster.synthesize(input,
++          voiceId: voiceId, speed: speed, log: _onLog);
+     } on StateError catch (e) {
+       await _json(request, {'error': e.message},
+           status: HttpStatus.serviceUnavailable);
+diff --git a/lib/services/speech_cluster_service.dart b/lib/services/speech_cluster_service.dart
+new file mode 100644
+index 0000000..05d60b0
+--- /dev/null
++++ b/lib/services/speech_cluster_service.dart
+@@ -0,0 +1,338 @@
++// Kokoro speech across the phone cluster.
++//
++// Workers: while a phone is a cluster worker and has a Kokoro voice pack, it
++// also runs a small speech service on the worker port + 1 (50053).
++// Master: long text for /v1/audio/speech is cut into parts, one per ready
++// phone (the master included), made at the same time and joined in order.
++// A part whose worker fails is made on the master instead.
++
++import 'dart:async';
++import 'dart:convert';
++import 'dart:io';
++import 'dart:typed_data';
++
++import 'package:get/get.dart';
++import 'package:llama_flutter_android/llama_flutter_android.dart';
++import 'package:path_provider/path_provider.dart';
++
++import 'cluster_service.dart';
++import 'kokoro_tts_service.dart';
++
++/// Offset from a worker's llama.cpp RPC port to its speech port.
++const int speechPortOffset = 1;
++
++/// Below this many characters, splitting isn't worth the overhead.
++const int _minCharsToSplit = 700;
++
++// ── WAV helpers (16-bit PCM, as written by sherpa-onnx) ─────────────────
++
++class _Pcm {
++  final int sampleRate;
++  final int channels;
++  final int bits;
++  final Uint8List data;
++  const _Pcm(this.sampleRate, this.channels, this.bits, this.data);
++}
++
++_Pcm _readWav(Uint8List b) {
++  String tag(int o) => String.fromCharCodes(b.sublist(o, o + 4));
++  if (b.length < 44 || tag(0) != 'RIFF' || tag(8) != 'WAVE') {
++    throw const FormatException('Not a WAV file');
++  }
++  final v = ByteData.sublistView(b);
++  var rate = 24000, channels = 1, bits = 16;
++  Uint8List? data;
++  var o = 12;
++  while (o + 8 <= b.length) {
++    final id = tag(o);
++    final size = v.getUint32(o + 4, Endian.little);
++    final start = o + 8;
++    final end = (start + size).clamp(0, b.length);
++    if (id == 'fmt ') {
++      channels = v.getUint16(start + 2, Endian.little);
++      rate = v.getUint32(start + 4, Endian.little);
++      bits = v.getUint16(start + 14, Endian.little);
++    } else if (id == 'data') {
++      data = b.sublist(start, end);
++      break;
++    }
++    o = start + size + (size & 1);
++  }
++  if (data == null) throw const FormatException('WAV has no audio data');
++  return _Pcm(rate, channels, bits, data);
++}
++
++Uint8List _wavHeader(int rate, int channels, int bits, int dataLen) {
++  final h = ByteData(44);
++  void s(int o, String t) {
++    for (var i = 0; i < 4; i++) {
++      h.setUint8(o + i, t.codeUnitAt(i));
++    }
++  }
++
++  final blockAlign = channels * bits ~/ 8;
++  s(0, 'RIFF');
++  h.setUint32(4, 36 + dataLen, Endian.little);
++  s(8, 'WAVE');
++  s(12, 'fmt ');
++  h.setUint32(16, 16, Endian.little);
++  h.setUint16(20, 1, Endian.little); // PCM
++  h.setUint16(22, channels, Endian.little);
++  h.setUint32(24, rate, Endian.little);
++  h.setUint32(28, rate * blockAlign, Endian.little);
++  h.setUint16(32, blockAlign, Endian.little);
++  h.setUint16(34, bits, Endian.little);
++  s(36, 'data');
++  h.setUint32(40, dataLen, Endian.little);
++  return h.buffer.asUint8List();
++}
++
++/// Splits text into [n] runs of whole sentences with about equal length.
++List<String> _splitEven(String text, int n) {
++  final sentences = text
++      .split(RegExp(r'(?<=[.!?;:])\s+'))
++      .map((s) => s.trim())
++      .where((s) => s.isNotEmpty)
++      .toList();
++  if (n <= 1 || sentences.length < 2) return [text];
++  n = n.clamp(1, sentences.length);
++  final total = sentences.fold<int>(0, (a, s) => a + s.length + 1);
++  final target = total / n;
++  final parts = <String>[];
++  var cur = StringBuffer();
++  var done = 0;
++  for (var i = 0; i < sentences.length; i++) {
++    final s = sentences[i];
++    if (cur.isNotEmpty) cur.write(' ');
++    cur.write(s);
++    done += s.length + 1;
++    final left = sentences.length - i - 1;
++    final partsLeft = n - parts.length - 1;
++    if (partsLeft > 0 && (done >= target * (parts.length + 1) || left == partsLeft)) {
++      parts.add(cur.toString());
++      cur = StringBuffer();
++    }
++  }
++  if (cur.isNotEmpty) parts.add(cur.toString());
++  return parts;
++}
++
++// ── Worker side ─────────────────────────────────────────────────────────
++
++class SpeechWorkerServer {
++  SpeechWorkerServer._();
++  static final SpeechWorkerServer instance = SpeechWorkerServer._();
++
++  HttpServer? _server;
++  bool get running => _server != null;
++  int get port => LlamaCluster.defaultPort + speechPortOffset;
++
++  Future<void> start() async {
++    if (_server != null) return;
++    try {
++      final s = await HttpServer.bind(InternetAddress.anyIPv4, port, shared: true);
++      _server = s;
++      unawaited(_serve(s));
++    } catch (_) {
++      _server = null;
++    }
++  }
++
++  Future<void> stop() async {
++    final s = _server;
++    _server = null;
++    await s?.close(force: true);
++  }
++
++  Future<void> _serve(HttpServer s) async {
++    await for (final req in s) {
++      unawaited(_handle(req));
++    }
++  }
++
++  Future<void> _handle(HttpRequest req) async {
++    final res = req.response;
++    try {
++      final path = req.uri.path;
++      if (req.method == 'GET' && path == '/speech/health') {
++        final ready = await KokoroTts.instance.ready;
++        res.headers.contentType = ContentType.json;
++        res.write(jsonEncode({'ready': ready}));
++        await res.close();
++        return;
++      }
++      if (req.method == 'POST' && path == '/speech') {
++        final bytes = BytesBuilder(copy: false);
++        await for (final c in req) {
++          bytes.add(c);
++          if (bytes.length > 400000) throw const HttpException('Too large');
++        }
++        final body = jsonDecode(utf8.decode(bytes.takeBytes())) as Map<String, dynamic>;
++        final text = (body['text'] ?? '').toString();
++        final sid = (body['sid'] as num?)?.toInt();
++        final speed = (body['speed'] as num?)?.toDouble();
++        final wav = await KokoroTts.instance
++            .synthesizeToFile(text, voiceId: sid, speed: speed);
++        try {
++          res.headers.contentType = ContentType('audio', 'wav');
++          res.headers.contentLength = await wav.length();
++          await res.addStream(wav.openRead());
++          await res.close();
++        } finally {
++          try {
++            await wav.delete();
++          } catch (_) {}
++        }
++        return;
++      }
++      res.statusCode = HttpStatus.notFound;
++      await res.close();
++    } catch (e) {
++      try {
++        res.statusCode = HttpStatus.internalServerError;
++        res.write('$e');
++        await res.close();
++      } catch (_) {}
++    }
++  }
++}
++
++// ── Master side ─────────────────────────────────────────────────────────
++
++class SpeechCluster {
++  /// Makes speech for [text], split across ready cluster workers when this
++  /// phone is a cluster master and the text is long. Falls back to this
++  /// phone alone. [log] receives short progress lines.
++  static Future<File> synthesize(String text,
++      {int? voiceId, double? speed, void Function(String)? log}) async {
++    final tts = KokoroTts.instance;
++    final clean = cleanForSpeech(text);
++    final workers = _candidateWorkers();
++    if (workers.isEmpty || clean.length < _minCharsToSplit) {
++      return tts.synthesizeToFile(clean, voiceId: voiceId, speed: speed);
++    }
++
++    // Which workers can speak right now?
++    final checks = await Future.wait(workers.map(_isReady));
++    final ready = [
++      for (var i = 0; i < workers.length; i++)
++        if (checks[i]) workers[i]
++    ];
++    if (ready.isEmpty) {
++      log?.call('Speech: no cluster workers ready, using this phone');
++      return tts.synthesizeToFile(clean, voiceId: voiceId, speed: speed);
++    }
++
++    final sid = voiceId ?? tts.voice;
++    final sp = speed ?? tts.speed;
++    final parts = _splitEven(clean, ready.length + 1);
++    log?.call('Speech: split into ${parts.length} parts across '
++        '${parts.length} phones');
++
++    // Part 0 on this phone, the rest on workers, all at the same time.
++    final jobs = <Future<Uint8List?>>[
++      for (var i = 0; i < parts.length; i++)
++        i == 0
++            ? _local(parts[i], sid, sp)
++            : _remoteOrNull(ready[i - 1], parts[i], sid, sp),
++    ];
++    final results = await Future.wait(jobs);
++
++    // Any worker that failed: make its part here.
++    for (var i = 0; i < results.length; i++) {
++      if (results[i] == null) {
++        log?.call('Speech: part ${i + 1} failed on a worker, making it here');
++        results[i] = await _local(parts[i], sid, sp);
++      }
++    }
++
++    final pcm = results.map((b) => _readWav(b!)).toList();
++    final first = pcm.first;
++    for (final p in pcm) {
++      if (p.sampleRate != first.sampleRate ||
++          p.channels != first.channels ||
++          p.bits != first.bits) {
++        throw StateError('Phones produced different audio formats; '
++            'use the same Kokoro voice pack on every phone');
++      }
++    }
++    final dataLen = pcm.fold<int>(0, (a, p) => a + p.data.length);
++    final tmp = await getTemporaryDirectory();
++    final out = File('${tmp.path}/kokoro_cluster_${DateTime.now().microsecondsSinceEpoch}.wav');
++    final sink = out.openWrite();
++    sink.add(_wavHeader(first.sampleRate, first.channels, first.bits, dataLen));
++    for (final p in pcm) {
++      sink.add(p.data);
++    }
++    await sink.close();
++    return out;
++  }
++
++  static List<ClusterWorker> _candidateWorkers() {
++    if (!Get.isRegistered<ClusterService>()) return const [];
++    final c = Get.find<ClusterService>();
++    if (c.role != ClusterRole.master) return const [];
++    return c.workers.toList();
++  }
++
++  static Future<bool> _isReady(ClusterWorker w) async {
++    final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
++    try {
++      final req = await client
++          .getUrl(Uri.http('${w.host}:${w.port + speechPortOffset}', '/speech/health'))
++          .timeout(const Duration(seconds: 3));
++      final res = await req.close().timeout(const Duration(seconds: 3));
++      final body = await res.transform(utf8.decoder).join();
++      return res.statusCode == 200 && (jsonDecode(body) as Map)['ready'] == true;
++    } catch (_) {
++      return false;
++    } finally {
++      client.close(force: true);
++    }
++  }
++
++  static Future<Uint8List> _local(String text, int sid, double speed) async {
++    final f = await KokoroTts.instance
++        .synthesizeToFile(text, voiceId: sid, speed: speed);
++    try {
++      return await f.readAsBytes();
++    } finally {
++      try {
++        await f.delete();
++      } catch (_) {}
++    }
++  }
++
++  static Future<Uint8List?> _remoteOrNull(
++      ClusterWorker w, String text, int sid, double speed) async {
++    try {
++      return await _remote(w, text, sid, speed);
++    } catch (_) {
++      return null;
++    }
++  }
++
++  static Future<Uint8List> _remote(
++      ClusterWorker w, String text, int sid, double speed) async {
++    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
++    try {
++      final req = await client
++          .postUrl(Uri.http('${w.host}:${w.port + speechPortOffset}', '/speech'));
++      req.headers.contentType = ContentType.json;
++      req.write(jsonEncode({'text': text, 'sid': sid, 'speed': speed}));
++      final res = await req.close().timeout(const Duration(minutes: 45));
++      final b = BytesBuilder(copy: false);
++      await for (final c in res) {
++        b.add(c);
++      }
++      if (res.statusCode != 200) {
++        throw HttpException('Worker ${w.host} returned ${res.statusCode}');
++      }
++      final bytes = b.takeBytes();
++      _readWav(bytes); // validate
++      return bytes;
++    } finally {
++      client.close(force: true);
++    }
++  }
++}
+diff --git a/lib/views/cluster_view.dart b/lib/views/cluster_view.dart
+index 3e7b613..1abdc7c 100644
+--- a/lib/views/cluster_view.dart
++++ b/lib/views/cluster_view.dart
+@@ -8,6 +8,7 @@ import 'package:qr_flutter/qr_flutter.dart';
+ 
+ import '../core/ui.dart';
+ import '../services/cluster_service.dart';
++import '../services/kokoro_tts_service.dart';
+ 
+ /// Phone cluster: pick Master (runs the model) or Worker (lends this phone),
+ /// and pair them by scanning the worker's QR code.
+@@ -179,6 +180,15 @@ class _ClusterViewState extends State<ClusterView> {
+         const SizedBox(height: 16),
+       ],
+       AppCard(padding: const EdgeInsets.fromLTRB(16, 24, 16, 20), child: body),
++      if (ClusterService.canBeMaster)
++        FutureBuilder<bool>(
++          future: KokoroTts.instance.ready,
++          builder: (context, snap) => SectionFootnote(snap.data == true
++              ? 'Kokoro speech: this phone also makes its share of long '
++                  'speech requests for the master.'
++              : 'Kokoro speech: download a voice pack in Settings > Read aloud '
++                  'so this phone can help make speech too.'),
++        ),
+       SectionFootnote(ClusterService.workerStopsWithApp
+           ? 'Keep this device plugged in, on the same Wi-Fi, with PrivateLM open: '
+               'iOS pauses apps in the background. Close PrivateLM to stop sharing.'
+diff --git a/pubspec.yaml b/pubspec.yaml
+index 7a04e47..8580fb3 100644
+--- a/pubspec.yaml
++++ b/pubspec.yaml
+@@ -1,7 +1,7 @@
+ name: privatelm
+ description: AI Chat — Local/Cloud LLM Assistant
+ publish_to: "none"
+-version: 1.0.8+8
++version: 1.0.9+9
+ 
+ environment:
+   sdk: ">=3.3.0 <4.0.0"
